@@ -23,6 +23,9 @@ use crate::{
 
 pub const APP_TITLE: &str = "SpaceTree";
 
+/// Shown when Scan or Enter submits a path field with no text.
+const EMPTY_PATH_ERROR: &str = "path is empty";
+
 enum Phase {
     Idle,
     Scanning(PathBuf),
@@ -62,6 +65,9 @@ struct SpaceTreeApp {
     autoscan: bool,
     selected: Option<PathBuf>,
     path_focused: bool,
+    /// Set when an empty path is submitted while a scan is on screen.
+    /// Cleared when the field changes or a scan actually starts.
+    input_error: Option<String>,
     last_note: Option<String>,
     split_top: f32,
     legend: Vec<LegendRow>,
@@ -99,6 +105,7 @@ impl SpaceTreeApp {
             autoscan: autoscan.is_some(),
             selected: None,
             path_focused: false,
+            input_error: None,
             last_note: None,
             split_top: 0.42,
             legend: Vec::new(),
@@ -112,19 +119,41 @@ impl SpaceTreeApp {
         }
     }
 
-    fn start_scan(&mut self, ctx: &egui::Context) {
+    /// `Some(path)` when a worker should walk that path.
+    ///
+    /// An empty field is input validation. A scan already on screen stays
+    /// there, including its selection and volume figures, so a stray submit
+    /// cannot discard it. With nothing loaded, the window shows the failure.
+    fn prepare_scan(&mut self) -> Option<PathBuf> {
         if matches!(self.phase, Phase::Scanning(_)) {
-            return;
+            return None;
         }
         if self.path_text.is_empty() {
-            self.phase = Phase::Failed("path is empty".into());
-            return;
+            self.reject_empty_path();
+            return None;
         }
         let path = self
             .chosen_path
             .clone()
             .unwrap_or_else(|| PathBuf::from(&self.path_text));
+        self.input_error = None;
         self.phase = Phase::Scanning(path.clone());
+        self.clear_loaded();
+        Some(path)
+    }
+
+    fn reject_empty_path(&mut self) {
+        if matches!(self.phase, Phase::Ready) && self.result.is_some() {
+            self.input_error = Some(EMPTY_PATH_ERROR.into());
+            return;
+        }
+        self.input_error = None;
+        self.phase = Phase::Failed(EMPTY_PATH_ERROR.into());
+        self.clear_loaded();
+    }
+
+    /// Drop the loaded scan so a hidden selection cannot stay actionable.
+    fn clear_loaded(&mut self) {
         self.result = None;
         self.volume = VolumeSpace::default();
         self.selected = None;
@@ -135,6 +164,12 @@ impl SpaceTreeApp {
         self.links.borrow_mut().clear();
         self.map_cache = None;
         self.zoom = None;
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.prepare_scan() else {
+            return;
+        };
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let ctx = ctx.clone();
@@ -177,6 +212,7 @@ impl SpaceTreeApp {
             match rx.try_recv() {
                 Ok(ScanUpdate::Volume(volume)) => self.volume = volume,
                 Ok(ScanUpdate::Finished(Ok(mut finished))) => {
+                    self.input_error = None;
                     if finished.sort != self.sort || finished.descending != self.descending {
                         sort_tree(&mut finished.result.root, self.sort, self.descending);
                     }
@@ -192,8 +228,10 @@ impl SpaceTreeApp {
                     break;
                 }
                 Ok(ScanUpdate::Finished(Err(e))) => {
+                    self.input_error = None;
                     self.result = None;
                     self.volume = VolumeSpace::default();
+                    self.selected = None;
                     self.phase = Phase::Failed(e);
                     break;
                 }
@@ -202,13 +240,27 @@ impl SpaceTreeApp {
                     break;
                 }
                 Err(TryRecvError::Disconnected) => {
+                    self.input_error = None;
+                    self.result = None;
                     self.volume = VolumeSpace::default();
+                    self.selected = None;
                     self.phase = Phase::Failed("scan thread ended unexpectedly".into());
                     break;
                 }
             }
         }
     }
+
+    fn note_path_edit(&mut self) {
+        self.chosen_path = None;
+        self.input_error = None;
+    }
+}
+
+/// Enter submits the path field. A press while the table or map is focused
+/// must not start a scan.
+fn enter_submits_path(enter_pressed: bool, path_focused: bool) -> bool {
+    enter_pressed && path_focused
 }
 
 /// SpaceTree's Dock icon. eframe replaces the bundle icon at runtime with its
@@ -294,7 +346,7 @@ impl eframe::App for SpaceTreeApp {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Q)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if !self.path_focused {
+        if !self.path_focused && matches!(self.phase, Phase::Ready) {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::C)) {
                 self.copy_selected(ctx);
             }
@@ -305,15 +357,20 @@ impl eframe::App for SpaceTreeApp {
                 self.zoom_out();
             }
         }
-        let enter = ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.command);
+        let submit_path = enter_submits_path(
+            ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.command),
+            self.path_focused,
+        );
         let scanning = matches!(self.phase, Phase::Scanning(_));
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    let can_use_path =
+                        matches!(self.phase, Phase::Ready) && self.selected.is_some();
                     if ui
                         .add_enabled(
-                            self.selected.is_some(),
+                            can_use_path,
                             egui::Button::new("Reveal in Finder").shortcut_text("⌘O"),
                         )
                         .clicked()
@@ -323,7 +380,7 @@ impl eframe::App for SpaceTreeApp {
                     }
                     if ui
                         .add_enabled(
-                            self.selected.is_some(),
+                            can_use_path,
                             egui::Button::new("Copy Path").shortcut_text("⌘C"),
                         )
                         .clicked()
@@ -350,7 +407,7 @@ impl eframe::App for SpaceTreeApp {
                                 .fill(Color32::from_rgb(28, 88, 128)),
                         )
                         .clicked()
-                        || enter
+                        || submit_path
                     {
                         self.start_scan(ctx);
                     }
@@ -358,6 +415,7 @@ impl eframe::App for SpaceTreeApp {
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
                             self.path_text = p.to_string_lossy().into_owned();
                             self.chosen_path = Some(p);
+                            self.input_error = None;
                         }
                     }
                     if let Some(path) = ui
@@ -374,15 +432,24 @@ impl eframe::App for SpaceTreeApp {
                             .desired_width(ui.available_width()),
                     );
                     if edit.changed() {
-                        self.chosen_path = None;
+                        self.note_path_edit();
                     }
                     self.path_focused = edit.has_focus();
                 });
             });
+            if let Some(error) = &self.input_error {
+                ui.colored_label(ERROR_FG, error);
+            }
         });
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            if self.volume.root_used.is_some() && self.volume.total > 0 {
+            if let Some(error) = &self.input_error {
+                ui.colored_label(ERROR_FG, error);
+            }
+            if matches!(self.phase, Phase::Scanning(_) | Phase::Ready)
+                && self.volume.root_used.is_some()
+                && self.volume.total > 0
+            {
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(70, 180, 95, 55))
                     .inner_margin(egui::vec2(5.0, 2.0))
@@ -445,17 +512,19 @@ impl eframe::App for SpaceTreeApp {
                     ui.label("Ready");
                 }
             });
-            if let Some(result) = &self.result {
-                if result.error_count > 0 {
-                    let (line, act) = incomplete_warning(result);
-                    let color = if act {
-                        ui.visuals().warn_fg_color
-                    } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    let warning = ui.colored_label(color, line);
-                    if !result.blocked.is_empty() {
-                        warning.on_hover_text(blocked_help(result));
+            if matches!(self.phase, Phase::Ready) {
+                if let Some(result) = &self.result {
+                    if result.error_count > 0 {
+                        let (line, act) = incomplete_warning(result);
+                        let color = if act {
+                            ui.visuals().warn_fg_color
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        let warning = ui.colored_label(color, line);
+                        if !result.blocked.is_empty() {
+                            warning.on_hover_text(blocked_help(result));
+                        }
                     }
                 }
             }
@@ -1822,5 +1891,305 @@ mod font_tests {
             Path::new("/System/Library/Fonts/Supplemental/Arial Unicode.ttf").is_file()
         );
         let _ = ctx.end_pass();
+    }
+}
+
+#[cfg(test)]
+mod scan_state_tests {
+    use super::*;
+
+    fn node(path: &str, is_dir: bool, children: Vec<Node>) -> Node {
+        Node {
+            name: Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string()),
+            path: PathBuf::from(path),
+            is_dir,
+            size: 100,
+            logical: 80,
+            files: if is_dir { children.len() as u64 } else { 1 },
+            color_ext: String::new(),
+            modified: None,
+            created: None,
+            percent_of_disk: 1.0,
+            children,
+        }
+    }
+
+    fn result_with(root: Node) -> ScanResult {
+        ScanResult {
+            root,
+            volume_total: 10_000,
+            volume_used: Some(6_000),
+            volume_on_disk: Some(5_500),
+            volume_free: 4_000,
+            volume_available: Some(4_500),
+            hidden: 100,
+            hidden_outside: 40,
+            error_count: 2,
+            blocked_count: 1,
+            privacy_count: 0,
+            unknown_count: 0,
+            protected_count: 0,
+            system_count: 1,
+            blocked: Vec::new(),
+            disk_access: DiskAccess::Unknown,
+        }
+    }
+
+    fn volume_banner() -> VolumeSpace {
+        VolumeSpace {
+            total: 10_000,
+            free: 4_000,
+            available: Some(4_500),
+            root_used: Some(5_500),
+        }
+    }
+
+    fn loaded() -> SpaceTreeApp {
+        let file = node("/synthetic/notes.txt", false, Vec::new());
+        let root = node("/synthetic", true, vec![file]);
+        let mut app = SpaceTreeApp::new();
+        app.autoscan = false;
+        app.path_text = "/synthetic".into();
+        app.chosen_path = Some(PathBuf::from("/synthetic"));
+        app.phase = Phase::Ready;
+        app.result = Some(result_with(root));
+        app.selected = Some(PathBuf::from("/synthetic/notes.txt"));
+        app.volume = volume_banner();
+        app.expanded.insert(PathBuf::from("/synthetic"));
+        app.zoom = Some(PathBuf::from("/synthetic"));
+        app.last_note = Some("copied /synthetic/notes.txt".into());
+        app.hidden_help = "kept help".into();
+        app.legend = vec![LegendRow {
+            key: "txt".into(),
+            physical: 80,
+            files: 1,
+        }];
+        app
+    }
+
+    fn assert_loaded_kept(app: &SpaceTreeApp) {
+        assert!(matches!(app.phase, Phase::Ready));
+        assert_eq!(app.input_error.as_deref(), Some(EMPTY_PATH_ERROR));
+        assert_eq!(
+            app.selected.as_deref(),
+            Some(Path::new("/synthetic/notes.txt"))
+        );
+        let result = app.result.as_ref().expect("loaded result");
+        assert_eq!(result.root.path, Path::new("/synthetic"));
+        assert_eq!(result.error_count, 2);
+        assert_eq!(result.volume_used, Some(6_000));
+        assert_eq!(app.volume.total, 10_000);
+        assert_eq!(app.volume.root_used, Some(5_500));
+        assert!(app.expanded.contains(Path::new("/synthetic")));
+        assert_eq!(app.zoom.as_deref(), Some(Path::new("/synthetic")));
+        assert_eq!(app.legend.len(), 1);
+        assert_eq!(
+            app.last_note.as_deref(),
+            Some("copied /synthetic/notes.txt")
+        );
+        assert_eq!(app.hidden_help, "kept help");
+    }
+
+    fn failure(phase: &Phase) -> Option<&str> {
+        match phase {
+            Phase::Failed(message) => Some(message),
+            Phase::Idle | Phase::Scanning(_) | Phase::Ready => None,
+        }
+    }
+
+    #[test]
+    fn empty_path_keeps_the_scan_on_screen() {
+        let mut app = loaded();
+        app.path_text.clear();
+        app.chosen_path = None;
+        assert!(app.prepare_scan().is_none());
+        assert_loaded_kept(&app);
+        assert!(app.prepare_scan().is_none());
+        assert_loaded_kept(&app);
+    }
+
+    #[test]
+    fn editing_the_path_clears_the_validation_error() {
+        let mut app = loaded();
+        app.path_text.clear();
+        app.prepare_scan();
+        assert_loaded_kept(&app);
+        app.note_path_edit();
+        assert!(app.input_error.is_none());
+        assert!(app.chosen_path.is_none());
+        assert!(matches!(app.phase, Phase::Ready));
+        assert_eq!(
+            app.selected.as_deref(),
+            Some(Path::new("/synthetic/notes.txt"))
+        );
+    }
+
+    #[test]
+    fn empty_path_with_nothing_on_screen_fails_and_drops_stale_state() {
+        let mut app = SpaceTreeApp::new();
+        app.autoscan = false;
+        app.path_text.clear();
+        app.chosen_path = None;
+        app.phase = Phase::Idle;
+        app.result = Some(result_with(node("/old", true, Vec::new())));
+        app.selected = Some(PathBuf::from("/old/hidden.txt"));
+        app.volume = volume_banner();
+        app.zoom = Some(PathBuf::from("/old"));
+        assert!(app.prepare_scan().is_none());
+        assert_eq!(failure(&app.phase), Some(EMPTY_PATH_ERROR));
+        assert!(app.input_error.is_none());
+        assert!(app.result.is_none());
+        assert!(app.selected.is_none());
+        assert!(app.zoom.is_none());
+        assert_eq!(app.volume.total, 0);
+        assert!(app.volume.root_used.is_none());
+    }
+
+    #[test]
+    fn ready_without_a_result_does_not_keep_a_hidden_selection() {
+        let mut app = SpaceTreeApp::new();
+        app.autoscan = false;
+        app.path_text.clear();
+        app.phase = Phase::Ready;
+        app.selected = Some(PathBuf::from("/hidden"));
+        app.volume = volume_banner();
+        assert!(app.prepare_scan().is_none());
+        assert_eq!(failure(&app.phase), Some(EMPTY_PATH_ERROR));
+        assert!(app.input_error.is_none());
+        assert!(app.selected.is_none());
+        assert!(app.result.is_none());
+        assert_eq!(app.volume.total, 0);
+    }
+
+    #[test]
+    fn whitespace_path_starts_a_scan() {
+        let mut app = loaded();
+        app.path_text = " ".into();
+        app.chosen_path = None;
+        assert_eq!(app.prepare_scan().as_deref(), Some(Path::new(" ")));
+        assert!(matches!(app.phase, Phase::Scanning(path) if path == Path::new(" ")));
+        assert!(app.input_error.is_none());
+        assert!(app.selected.is_none());
+        assert!(app.result.is_none());
+    }
+
+    #[test]
+    fn scanning_ignores_an_empty_path() {
+        let mut app = loaded();
+        app.phase = Phase::Scanning(PathBuf::from("/synthetic"));
+        app.path_text.clear();
+        app.volume.total = 42;
+        assert!(app.prepare_scan().is_none());
+        assert!(matches!(app.phase, Phase::Scanning(path) if path == Path::new("/synthetic")));
+        assert!(app.input_error.is_none());
+        assert_eq!(app.volume.total, 42);
+        assert_eq!(
+            app.selected.as_deref(),
+            Some(Path::new("/synthetic/notes.txt"))
+        );
+    }
+
+    #[test]
+    fn retry_replaces_the_scan_and_drops_the_old_selection() {
+        let mut app = loaded();
+        app.path_text.clear();
+        app.note_path_edit();
+        app.prepare_scan();
+        assert_loaded_kept(&app);
+        app.path_text = "/next".into();
+        app.note_path_edit();
+        assert_eq!(app.prepare_scan().as_deref(), Some(Path::new("/next")));
+        assert!(app.selected.is_none());
+        assert!(app.result.is_none());
+        assert!(app.input_error.is_none());
+        assert_eq!(app.volume.total, 0);
+        assert!(app.volume.root_used.is_none());
+
+        let (tx, rx) = mpsc::channel();
+        app.rx = Some(rx);
+        tx.send(ScanUpdate::Finished(Ok(FinishedScan {
+            result: result_with(node("/next", true, Vec::new())),
+            legend: Vec::new(),
+            ollama: BTreeMap::new(),
+            sort: app.sort,
+            descending: app.descending,
+        })))
+        .unwrap();
+        app.poll_scan();
+        assert!(matches!(app.phase, Phase::Ready));
+        assert!(app.selected.is_none());
+        assert!(app.input_error.is_none());
+        assert_eq!(
+            app.result.as_ref().map(|result| result.root.path.as_path()),
+            Some(Path::new("/next"))
+        );
+    }
+
+    #[test]
+    fn volume_update_during_scan_keeps_the_early_banner_data() {
+        let mut app = loaded();
+        app.path_text = "/".into();
+        app.chosen_path = Some(PathBuf::from("/"));
+        assert_eq!(app.prepare_scan().as_deref(), Some(Path::new("/")));
+        let (tx, rx) = mpsc::channel();
+        app.rx = Some(rx);
+        tx.send(ScanUpdate::Volume(VolumeSpace {
+            total: 80_000,
+            free: 30_000,
+            available: Some(40_000),
+            root_used: Some(50_000),
+        }))
+        .unwrap();
+        app.poll_scan();
+        assert!(matches!(app.phase, Phase::Scanning(_)));
+        assert_eq!(app.volume.total, 80_000);
+        assert_eq!(app.volume.root_used, Some(50_000));
+        assert_eq!(app.volume.available, Some(40_000));
+        assert!(app.selected.is_none());
+        drop(tx);
+    }
+
+    #[test]
+    fn failed_scan_and_disconnect_leave_no_selection() {
+        let mut app = loaded();
+        app.path_text = "/missing".into();
+        app.chosen_path = None;
+        assert!(app.prepare_scan().is_some());
+        let (tx, rx) = mpsc::channel();
+        app.rx = Some(rx);
+        tx.send(ScanUpdate::Finished(Err("missing: not found".into())))
+            .unwrap();
+        app.poll_scan();
+        assert_eq!(failure(&app.phase), Some("missing: not found"));
+        assert!(app.selected.is_none());
+        assert!(app.result.is_none());
+        assert_eq!(app.volume.total, 0);
+        assert!(app.input_error.is_none());
+
+        let mut app = loaded();
+        app.path_text = "/missing".into();
+        app.chosen_path = None;
+        assert!(app.prepare_scan().is_some());
+        let (tx, rx) = mpsc::channel();
+        app.rx = Some(rx);
+        drop(tx);
+        app.poll_scan();
+        assert_eq!(failure(&app.phase), Some("scan thread ended unexpectedly"));
+        assert!(app.selected.is_none());
+        assert!(app.result.is_none());
+        assert_eq!(app.volume.total, 0);
+        assert!(app.volume.root_used.is_none());
+        assert!(app.input_error.is_none());
+    }
+
+    #[test]
+    fn enter_submits_only_from_the_path_field() {
+        assert!(enter_submits_path(true, true));
+        assert!(!enter_submits_path(true, false));
+        assert!(!enter_submits_path(false, true));
+        assert!(!enter_submits_path(false, false));
     }
 }
