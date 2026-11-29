@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::ffi::OsString;
@@ -88,6 +88,7 @@ impl CloneBook {
     }
 }
 
+#[derive(Clone)]
 struct ExtSum {
     physical: u64,
     files: u64,
@@ -335,6 +336,7 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
     let volume_total = volume.total;
     let seen = Mutex::new(HashSet::new());
     let clones = CloneBook::default();
+    let shared = SharedBook::default();
     let errors = AtomicU64::new(0);
     let refusals = Refusals::default();
     let disk_access = std::sync::OnceLock::new();
@@ -352,11 +354,13 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
         skip,
         seen: &seen,
         clones: &clones,
+        shared: &shared,
         errors: &errors,
         refusals: &refusals,
         access: &disk_access,
         me: effective_uid(),
         twin: None,
+        phase: 0,
     };
     let mut root = if lmeta.file_type().is_dir() {
         walk.dir(path, &lmeta)?.0
@@ -374,16 +378,23 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
     // firmlinks (/Users, /Applications, ...). What the Data volume holds
     // outside them is used space too, reachable under its own mount point.
     let boot_root = real_root.as_deref().unwrap_or(path) == Path::new("/");
+    // Both walks share one claim book. Settle only after the Data-only walk
+    // has recorded its candidates, so phase 0 keeps bytes that a path sort
+    // would hand to `/System/Volumes/Data/...`.
+    let mut data_root = None;
     if volume.root_used.is_some() && boot_root && root.is_dir {
         let data = Walk {
             scan_root: Path::new(DATA_VOLUME),
             real_root: None,
             twin: Some((Path::new(DATA_VOLUME), Path::new("/"))),
+            phase: 1,
             ..walk
         };
-        if let Some(extra) = data.outside_twin() {
-            adopt(&mut root, extra, volume_total);
-        }
+        data_root = data.twin_root();
+    }
+    shared.settle(&mut root, data_root.as_mut(), volume_total, &clones);
+    if let Some(extra) = data_root.and_then(|node| present_data_only(node, volume_total)) {
+        adopt(&mut root, extra, volume_total);
     }
     Ok(ScanResult {
         root,
@@ -423,6 +434,29 @@ const DATA_VOLUME: &str = "/System/Volumes/Data";
 /// Name of the row that holds what the Data volume keeps outside the
 /// firmlinks; its path is [`DATA_VOLUME`].
 pub const DATA_ONLY_NAME: &str = "System/Volumes/Data";
+
+/// Keep the Data volume rows the main walk did not already reach.
+///
+/// Call this after shared bytes are settled. A folder whose files lost the
+/// claim still has a file count, so it stays; a folder with nothing in it
+/// does not.
+fn present_data_only(mut node: Node, volume_total: u64) -> Option<Node> {
+    node.children.retain(|c| c.size > 0 || c.files > 0);
+    if node.children.is_empty() {
+        return None;
+    }
+    let sum = |f: fn(&Node) -> u64| {
+        node.children
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(f(c)))
+    };
+    node.size = sum(|c| c.size);
+    node.logical = sum(|c| c.logical);
+    node.files = sum(|c| c.files);
+    node.percent_of_disk = percent_of_disk(node.size, volume_total);
+    node.name = DATA_ONLY_NAME.to_string();
+    Some(node)
+}
 
 /// Add `extra` as one more child of `root` and to its totals.
 fn adopt(root: &mut Node, extra: Node, volume_total: u64) {
@@ -1423,6 +1457,238 @@ struct Subdir {
     ino: u64,
 }
 
+/// A file whose allocated bytes may belong to another name. The walk records
+/// it with size 0; [`SharedBook::settle`] assigns the bytes later.
+struct SharedLeaf {
+    /// 0 is the scan the user asked for. 1 is the Data-only walk of `/`.
+    phase: u8,
+    path: PathBuf,
+    /// Child indexes from the walk root down to this file.
+    at: Vec<u32>,
+    dev: u64,
+    ino: u64,
+    nlink: u32,
+    clone_id: Option<u64>,
+    alloc: u64,
+    private_size: Option<u64>,
+    /// Extents prefetched while walking, for a file whose private size is
+    /// below its allocation. `None` means the map could not be read.
+    extents: Option<Vec<(u64, u64)>>,
+    ext: String,
+}
+
+/// Shared-inode claims collected during the parallel walk.
+///
+/// Rayon visits sibling directories concurrently, so claiming inside the walk
+/// moves bytes between folders from run to run. The walk only records
+/// candidates. Afterwards [`Self::settle`] runs the same `nlink`, then clone
+/// id, then private-size chain in `(phase, path)` order. Phase comes first so
+/// the Data-only walk cannot take bytes from the main walk: `/System/...`
+/// sorts ahead of `/Users/...` by path alone.
+#[derive(Default)]
+struct SharedBook {
+    leaves: Mutex<Vec<SharedLeaf>>,
+    /// Extension totals for directories that contain a candidate. Candidate
+    /// bytes are not in the totals yet.
+    exts: Mutex<HashMap<(u8, PathBuf), BTreeMap<String, ExtSum>>>,
+}
+
+/// Where a leaf sits, and the books that account for it.
+struct LeafPlace<'a> {
+    volume_total: u64,
+    clones: &'a CloneBook,
+    shared: &'a SharedBook,
+    errors: &'a AtomicU64,
+    phase: u8,
+    /// Child indexes from the walk root down to this leaf's parent.
+    at: &'a [u32],
+    index: u32,
+}
+
+impl SharedBook {
+    fn record(&self, leaf: SharedLeaf) {
+        self.leaves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(leaf);
+    }
+
+    fn store_ext(&self, phase: u8, path: &Path, totals: &BTreeMap<String, ExtSum>) {
+        self.exts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((phase, path.to_path_buf()), totals.clone());
+    }
+
+    /// Assign shared bytes onto `main` (phase 0) and `data` (phase 1).
+    ///
+    /// `data` is the Data volume walk before empty children are removed.
+    /// Index paths are the child positions from that walk.
+    fn settle(
+        &self,
+        main: &mut Node,
+        data: Option<&mut Node>,
+        volume_total: u64,
+        clones: &CloneBook,
+    ) {
+        let mut leaves = {
+            let mut guard = self.leaves.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if leaves.is_empty() {
+            return;
+        }
+        leaves.sort_by(|a, b| {
+            a.phase
+                .cmp(&b.phase)
+                .then_with(|| {
+                    a.path
+                        .as_os_str()
+                        .as_bytes()
+                        .cmp(b.path.as_os_str().as_bytes())
+                })
+                .then_with(|| a.at.cmp(&b.at))
+        });
+        let mut exts = {
+            let mut guard = self.exts.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let split = leaves
+            .iter()
+            .position(|leaf| leaf.phase > 0)
+            .unwrap_or(leaves.len());
+        for leaf in &leaves[..split] {
+            credit(
+                main,
+                leaf,
+                accounted_size(leaf, clones),
+                volume_total,
+                &mut exts,
+            );
+        }
+        if let Some(data) = data {
+            for leaf in &leaves[split..] {
+                if leaf.phase != 1 {
+                    continue;
+                }
+                credit(
+                    data,
+                    leaf,
+                    accounted_size(leaf, clones),
+                    volume_total,
+                    &mut exts,
+                );
+            }
+        }
+    }
+}
+
+/// True when this file can share allocated bytes with another name.
+///
+/// Fully private files stay on the walk even if they carry a clone id, so a
+/// unique id on every file does not defer the whole tree. A missing private
+/// size falls back to the clone id, which is how a pure clone is recognized
+/// when the bulk listing did not return one.
+fn shared_candidate(
+    nlink: u32,
+    alloc: u64,
+    private_size: Option<u64>,
+    clone_id: Option<u64>,
+) -> bool {
+    nlink > 1
+        || private_size.is_some_and(|private| private < alloc)
+        || (private_size.is_none() && clone_id.is_some())
+}
+
+fn accounted_size(leaf: &SharedLeaf, clones: &CloneBook) -> u64 {
+    if leaf.nlink > 1 && !clones.first_link(leaf.dev, leaf.ino) {
+        return 0;
+    }
+    if leaf
+        .clone_id
+        .is_some_and(|id| !clones.first_of_id(leaf.dev, id))
+    {
+        return 0;
+    }
+    let mut size = leaf.alloc;
+    if leaf.private_size.is_some_and(|private| private < size) {
+        let Some(ranges) = &leaf.extents else {
+            return size;
+        };
+        let counted = clones
+            .extents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim(leaf.dev, ranges);
+        size = size.saturating_sub(counted);
+    }
+    size
+}
+
+fn credit(
+    tree: &mut Node,
+    leaf: &SharedLeaf,
+    size: u64,
+    volume_total: u64,
+    exts: &mut HashMap<(u8, PathBuf), BTreeMap<String, ExtSum>>,
+) {
+    if size == 0 {
+        return;
+    }
+    // `at` is empty only for a walk root, which is a directory. The last
+    // index is the file itself; every node above it is a directory whose
+    // dominant extension can change when these bytes land.
+    touch(tree, size, volume_total, exts, leaf, true);
+    let mut node = tree;
+    for (depth, &index) in leaf.at.iter().enumerate() {
+        node = &mut node.children[index as usize];
+        touch(
+            node,
+            size,
+            volume_total,
+            exts,
+            leaf,
+            depth + 1 != leaf.at.len(),
+        );
+    }
+}
+
+fn touch(
+    node: &mut Node,
+    size: u64,
+    volume_total: u64,
+    exts: &mut HashMap<(u8, PathBuf), BTreeMap<String, ExtSum>>,
+    leaf: &SharedLeaf,
+    directory: bool,
+) {
+    node.size = node.size.saturating_add(size);
+    node.percent_of_disk = percent_of_disk(node.size, volume_total);
+    if !directory {
+        return;
+    }
+    let path = node.path.clone();
+    if let Some(color) = revised_ext(exts, leaf.phase, &path, &leaf.ext, size) {
+        node.color_ext = color;
+    }
+}
+
+fn revised_ext(
+    exts: &mut HashMap<(u8, PathBuf), BTreeMap<String, ExtSum>>,
+    phase: u8,
+    path: &Path,
+    ext: &str,
+    size: u64,
+) -> Option<String> {
+    let key = (phase, path.to_path_buf());
+    let map = exts.get_mut(&key)?;
+    let entry = map.entry(ext.to_string()).or_insert(ExtSum {
+        physical: 0,
+        files: 0,
+    });
+    entry.physical = entry.physical.saturating_add(size);
+    Some(dominant_ext(map))
+}
+
 fn note_file(map: &mut BTreeMap<String, ExtSum>, name: &str, physical: u64) -> String {
     let key = ext_key(name);
     let entry = map.entry(key.clone()).or_insert(ExtSum {
@@ -1437,11 +1703,9 @@ fn note_file(map: &mut BTreeMap<String, ExtSum>, name: &str, physical: u64) -> S
 fn leaf_from_bulk(
     path: PathBuf,
     ent: &BulkEnt,
-    volume_total: u64,
-    clones: &CloneBook,
     by_ext: &mut BTreeMap<String, ExtSum>,
-    errors: &AtomicU64,
-) -> Node {
+    place: &LeafPlace<'_>,
+) -> (Node, bool) {
     let name = ent.name.to_string_lossy().into_owned();
     let symlink = ent.objtype == VLNK;
     let (logical, mut size, clone_id) = if ent.has_sizes && !symlink {
@@ -1454,32 +1718,61 @@ fn leaf_from_bulk(
         };
         (meta.len(), allocated_bytes(&meta), clone)
     } else {
-        errors.fetch_add(1, Ordering::Relaxed);
+        place.errors.fetch_add(1, Ordering::Relaxed);
         (0, 0, None)
     };
-    if !symlink {
-        if ent.nlink > 1 && !clones.first_link(ent.dev, ent.ino) {
+    let mut deferred = false;
+    if !symlink && shared_candidate(ent.nlink, size, ent.private_size, clone_id) {
+        let extents = if ent.private_size.is_some_and(|private| private < size) {
+            physical_extents(&path)
+        } else {
+            None
+        };
+        let mut at = place.at.to_vec();
+        at.push(place.index);
+        place.shared.record(SharedLeaf {
+            phase: place.phase,
+            path: path.clone(),
+            at,
+            dev: ent.dev,
+            ino: ent.ino,
+            nlink: ent.nlink,
+            clone_id,
+            alloc: size,
+            private_size: ent.private_size,
+            extents,
+            ext: ext_key(&name),
+        });
+        size = 0;
+        deferred = true;
+    } else if !symlink {
+        // Not shared. A repeated clone id on a fully private file still counts
+        // once; hard links and partial clones were deferred above.
+        if ent.nlink > 1 && !place.clones.first_link(ent.dev, ent.ino) {
             size = 0;
-        } else if clone_id.is_some_and(|id| !clones.first_of_id(ent.dev, id)) {
+        } else if clone_id.is_some_and(|id| !place.clones.first_of_id(ent.dev, id)) {
             size = 0;
         } else if ent.private_size.is_some_and(|private| private < size) {
-            size = clones.unshared(&path, ent.dev, size);
+            size = place.clones.unshared(&path, ent.dev, size);
         }
     }
     let color_ext = note_file(by_ext, &name, size);
-    Node {
-        name,
-        path,
-        is_dir: false,
-        size,
-        logical,
-        files: 1,
-        color_ext,
-        modified: ent.modified,
-        created: ent.created,
-        percent_of_disk: percent_of_disk(size, volume_total),
-        children: Vec::new(),
-    }
+    (
+        Node {
+            name,
+            path,
+            is_dir: false,
+            size,
+            logical,
+            files: 1,
+            color_ext,
+            modified: ent.modified,
+            created: ent.created,
+            percent_of_disk: percent_of_disk(size, place.volume_total),
+            children: Vec::new(),
+        },
+        deferred,
+    )
 }
 
 fn insert_seen(seen: &Mutex<HashSet<(u64, u64)>>, dev: u64, ino: u64) -> bool {
@@ -1496,6 +1789,7 @@ struct Walk<'a> {
     skip: &'a HashSet<PathBuf>,
     seen: &'a Mutex<HashSet<(u64, u64)>>,
     clones: &'a CloneBook,
+    shared: &'a SharedBook,
     errors: &'a AtomicU64,
     /// The scan root's real path, when it differs from `scan_root`.
     real_root: Option<&'a Path>,
@@ -1507,6 +1801,8 @@ struct Walk<'a> {
     /// Set for the walk of the Data volume's own root: a folder that is the
     /// same folder under the second path was already walked from there.
     twin: Option<(&'a Path, &'a Path)>,
+    /// 0 for the requested scan, 1 for the Data-only walk. Lower wins a tie.
+    phase: u8,
 }
 
 impl Walk<'_> {
@@ -1534,29 +1830,16 @@ impl Walk<'_> {
         }
     }
 
-    /// Walk the first `twin` path and keep what the walk of the second did
-    /// not already reach: the folders that are not the same folder there.
-    /// `None` when it cannot be listed or holds nothing more.
-    fn outside_twin(&self) -> Option<Node> {
+    /// Walk the first `twin` path. `None` when it cannot be listed.
+    ///
+    /// The node still has every child, including empty ones. Shared bytes are
+    /// not settled yet: index paths have to stay valid until then.
+    fn twin_root(&self) -> Option<Node> {
         let (own_root, _) = self.twin?;
-        let (mut node, _) = fs::metadata(own_root)
+        let (node, _) = fs::metadata(own_root)
             .and_then(|meta| self.dir(own_root, &meta))
             .map_err(|err| self.unreadable(own_root, &err))
             .ok()?;
-        node.children.retain(|c| c.size > 0 || c.files > 0);
-        if node.children.is_empty() {
-            return None;
-        }
-        let sum = |f: fn(&Node) -> u64| {
-            node.children
-                .iter()
-                .fold(0u64, |acc, c| acc.saturating_add(f(c)))
-        };
-        node.size = sum(|c| c.size);
-        node.logical = sum(|c| c.logical);
-        node.files = sum(|c| c.files);
-        node.percent_of_disk = percent_of_disk(node.size, self.volume_total);
-        node.name = DATA_ONLY_NAME.to_string();
         Some(node)
     }
 
@@ -1598,13 +1881,15 @@ impl Walk<'_> {
 
     fn dir(&self, path: &Path, meta: &Metadata) -> io::Result<(Node, BTreeMap<String, ExtSum>)> {
         insert_seen(self.seen, dev_id(meta), meta.ino());
-        self.dir_known(
+        let (node, totals, _) = self.dir_known(
             path,
             meta.modified().ok(),
             meta.created().ok(),
             dev_id(meta),
             meta.ino(),
-        )
+            &[],
+        )?;
+        Ok((node, totals))
     }
 
     fn dir_known(
@@ -1614,10 +1899,12 @@ impl Walk<'_> {
         created: Option<SystemTime>,
         dev: u64,
         ino: u64,
-    ) -> io::Result<(Node, BTreeMap<String, ExtSum>)> {
+        at: &[u32],
+    ) -> io::Result<(Node, BTreeMap<String, ExtSum>, bool)> {
         let mut children = Vec::new();
         let mut by_ext: BTreeMap<String, ExtSum> = BTreeMap::new();
         let mut subdirs = Vec::new();
+        let mut deferred = false;
         let entries = match open_dir(path, path == self.scan_root, dev, ino)
             .and_then(|dir| list_bulk(&dir, self.errors))
         {
@@ -1652,23 +1939,45 @@ impl Walk<'_> {
                     ino: ent.ino,
                 });
             } else {
-                children.push(leaf_from_bulk(
-                    child,
-                    &ent,
-                    self.volume_total,
-                    self.clones,
-                    &mut by_ext,
-                    self.errors,
-                ));
+                let index = u32::try_from(children.len()).unwrap_or(u32::MAX);
+                let place = LeafPlace {
+                    volume_total: self.volume_total,
+                    clones: self.clones,
+                    shared: self.shared,
+                    errors: self.errors,
+                    phase: self.phase,
+                    at,
+                    index,
+                };
+                let (node, shared_leaf) = leaf_from_bulk(child, &ent, &mut by_ext, &place);
+                deferred |= shared_leaf;
+                children.push(node);
             }
         }
-        let nested: Vec<(Node, BTreeMap<String, ExtSum>)> = subdirs
+        let base = u32::try_from(children.len()).unwrap_or(u32::MAX);
+        let nested: Vec<(Node, BTreeMap<String, ExtSum>, bool)> = subdirs
             .into_par_iter()
-            .map(|sub| self.dir_known(&sub.path, sub.modified, sub.created, sub.dev, sub.ino))
+            .enumerate()
+            .map(|(i, sub)| {
+                let mut child_at = at.to_vec();
+                child_at.push(base.saturating_add(u32::try_from(i).unwrap_or(u32::MAX)));
+                self.dir_known(
+                    &sub.path,
+                    sub.modified,
+                    sub.created,
+                    sub.dev,
+                    sub.ino,
+                    &child_at,
+                )
+            })
             .collect::<io::Result<_>>()?;
-        for (node, totals) in nested {
+        for (node, totals, child_deferred) in nested {
+            deferred |= child_deferred;
             merge_ext(&mut by_ext, totals);
             children.push(node);
+        }
+        if deferred {
+            self.shared.store_ext(self.phase, path, &by_ext);
         }
         let size = children
             .iter()
@@ -1694,6 +2003,7 @@ impl Walk<'_> {
                 children,
             },
             by_ext,
+            deferred,
         ))
     }
 }
@@ -1957,6 +2267,7 @@ mod whole_volume_tests {
         std::os::unix::fs::symlink(data.join("part/linked"), twin.join("part/linked")).unwrap();
 
         let (seen, clones) = (Mutex::new(HashSet::new()), CloneBook::default());
+        let shared = SharedBook::default();
         let (errors, refusals, skip) = (AtomicU64::new(0), Refusals::default(), HashSet::new());
         let walk = Walk {
             volume_total: 1 << 30,
@@ -1965,13 +2276,17 @@ mod whole_volume_tests {
             skip: &skip,
             seen: &seen,
             clones: &clones,
+            shared: &shared,
             errors: &errors,
             refusals: &refusals,
             access: &std::sync::OnceLock::new(),
             me: effective_uid(),
             twin: Some((&data, &twin)),
+            phase: 0,
         };
-        let extra = walk.outside_twin().unwrap();
+        let mut extra = walk.twin_root().unwrap();
+        shared.settle(&mut extra, None, 1 << 30, &clones);
+        let extra = present_data_only(extra, 1 << 30).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(extra.name, DATA_ONLY_NAME);
         let names: Vec<&str> = extra.children.iter().map(|c| c.name.as_str()).collect();
@@ -2010,6 +2325,123 @@ mod whole_volume_tests {
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(result.root.size, one);
         assert_eq!(result.root.files, 2);
+        assert_eq!(result.root.logical, 65536 * 2);
+        let first = result
+            .root
+            .children
+            .iter()
+            .find(|c| c.name == "first.bin")
+            .unwrap();
+        let second = result
+            .root
+            .children
+            .iter()
+            .find(|c| c.name == "second.bin")
+            .unwrap();
+        // `first.bin` sorts ahead of `second.bin`, so it keeps the bytes.
+        assert_eq!(first.size, one);
+        assert_eq!(second.size, 0);
+        assert_eq!(first.logical, 65536);
+        assert_eq!(second.logical, 65536);
+    }
+
+    #[test]
+    fn data_only_phase_keeps_shared_bytes_in_the_main_walk() {
+        // `data/aaa/...` sorts ahead of `main/zzz/...`. A path-only order would
+        // move the hard link into the Data-only row. Phase 0 must keep it.
+        let dir = std::env::temp_dir().join(format!(
+            "spacetree-phase-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let (main, data) = (dir.join("main"), dir.join("data"));
+        fs::create_dir_all(main.join("zzz")).unwrap();
+        fs::create_dir_all(data.join("aaa")).unwrap();
+        let keep = main.join("zzz/keep.bin");
+        fs::write(&keep, vec![9u8; 65536]).unwrap();
+        fs::hard_link(&keep, data.join("aaa/keep.bin")).unwrap();
+        fs::write(main.join("zzz/own.bin"), vec![1u8; 4096]).unwrap();
+        fs::write(data.join("aaa/own.bin"), vec![2u8; 4096]).unwrap();
+        let shared_bytes = fs::metadata(&keep).unwrap().blocks() * 512;
+        let main_own = fs::metadata(main.join("zzz/own.bin")).unwrap().blocks() * 512;
+        let data_own = fs::metadata(data.join("aaa/own.bin")).unwrap().blocks() * 512;
+
+        let seen = Mutex::new(HashSet::new());
+        let clones = CloneBook::default();
+        let shared = SharedBook::default();
+        let errors = AtomicU64::new(0);
+        let refusals = Refusals::default();
+        let skip = HashSet::new();
+        let access = std::sync::OnceLock::new();
+        let main_meta = fs::symlink_metadata(&main).unwrap();
+        let (mut main_node, _) = Walk {
+            volume_total: 1 << 30,
+            scan_root: &main,
+            real_root: None,
+            skip: &skip,
+            seen: &seen,
+            clones: &clones,
+            shared: &shared,
+            errors: &errors,
+            refusals: &refusals,
+            access: &access,
+            me: effective_uid(),
+            twin: None,
+            phase: 0,
+        }
+        .dir(&main, &main_meta)
+        .unwrap();
+        let mut data_node = Walk {
+            volume_total: 1 << 30,
+            scan_root: &data,
+            real_root: None,
+            skip: &skip,
+            seen: &seen,
+            clones: &clones,
+            shared: &shared,
+            errors: &errors,
+            refusals: &refusals,
+            access: &access,
+            me: effective_uid(),
+            twin: Some((&data, &main)),
+            phase: 1,
+        }
+        .twin_root()
+        .unwrap();
+        shared.settle(&mut main_node, Some(&mut data_node), 1 << 30, &clones);
+        let data_node = present_data_only(data_node, 1 << 30).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        let main_zzz = main_node.children.iter().find(|c| c.name == "zzz").unwrap();
+        let data_aaa = data_node.children.iter().find(|c| c.name == "aaa").unwrap();
+        let size_of =
+            |node: &Node, name: &str| node.children.iter().find(|c| c.name == name).unwrap().size;
+        assert_eq!(size_of(main_zzz, "keep.bin"), shared_bytes);
+        assert_eq!(size_of(data_aaa, "keep.bin"), 0);
+        assert_eq!(size_of(main_zzz, "own.bin"), main_own);
+        assert_eq!(size_of(data_aaa, "own.bin"), data_own);
+        assert_eq!(main_node.size, shared_bytes + main_own);
+        assert_eq!(data_node.size, data_own);
+        assert_eq!(
+            main_node.size + data_node.size,
+            shared_bytes + main_own + data_own
+        );
+        assert_eq!(main_zzz.files, 2);
+        assert_eq!(data_aaa.files, 2);
+        assert_eq!(data_node.name, DATA_ONLY_NAME);
+        let logical = |node: &Node, name: &str| {
+            node.children
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .logical
+        };
+        assert_eq!(logical(main_zzz, "keep.bin"), 65536);
+        assert_eq!(logical(data_aaa, "keep.bin"), 65536);
     }
 
     #[test]

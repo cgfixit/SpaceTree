@@ -48,8 +48,8 @@ The **Volumes** button lists what is mounted: the startup disk, other disks (APF
 
 - **Physical Size** is allocated bytes (`st_blocks * 512`) for regular files. Symlinks use their link-text length; **Logical Size** is `st_size`. A folder is the sum of its children. Units are decimal, as in Finder (1 GB = 1,000,000,000 bytes).
 - **One system call per batch.** On macOS the scan lists each directory with `getattrlistbulk`, which returns names, sizes, dates, and APFS clone ids together, and walks subdirectories in parallel. On Linux, where the crate also builds and tests, it uses ordinary file metadata, without clone ids.
-- **APFS clones count once.** A pure clone (`cp -c`, Finder Duplicate) counts as zero after the first file seen. A clone later edited in part counts only the blocks it no longer shares, read from its physical extents when available. Unavailable extent maps fall back to full allocation. `du` counts every clone in full.
-- **No double counting.** A file with several hard links counts once. Child symlinks are not followed, and `/System/Volumes` is skipped unless it is the scan root, so the Data volume is not counted twice.
+- **APFS clones count once.** A pure clone (`cp -c`, Finder Duplicate) keeps its allocated bytes on one file and counts as zero on the others. A clone later edited in part counts only the blocks it no longer shares, read from its physical extents when available. Unavailable extent maps fall back to full allocation. `du` counts every clone in full.
+- **No double counting.** A file with several hard links counts once. When files share allocated bytes, the earliest path in byte order keeps them. A scan of `/` settles the main walk before the Data-only walk, so bytes shared with a firmlinked file stay in the main tree. Child symlinks are not followed, and `/System/Volumes` is skipped unless it is the scan root, so the Data volume is not counted twice.
 - **Errors do not stop a scan.** An unreadable entry is counted and the rest is reported. An unreadable scan root fails the scan. A whole-volume scan also stops if macOS cannot list the mounts it must exclude.
 
 ## Ollama models
