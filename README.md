@@ -15,6 +15,7 @@ More captures are in [`screenshots/`](screenshots/). They use a synthetic tree, 
 - **Legend.** The extension colors in the scan, each with its size and share. Hover a row to highlight that extension in the map.
 - **Navigation.** A single click selects, and selecting a folder in the table outlines it in the map. Double-click a folder or its label to zoom in; double-click a file to reveal it in Finder. The bar above the map shows where you are: click any part of it to jump back, or press Esc or Zoom out to go up one level.
 - **Context menu.** Right-click a table row, tile, or folder label to reveal it in Finder or copy its path. Finder receives the original path, including names with spaces or non-UTF-8 bytes.
+- **Path field.** Scan submits the folder in the field. Enter does the same only while that field is focused, so a press in the table or map does not start a scan. An empty field is not a new scan: a scan already on screen stays, including its selection and volume figures, and the window shows `path is empty` under the field and in the status bar. With nothing loaded, the window reports `path is empty` and shows no table. A path that fails to scan replaces the previous view with the error, with no selection and no volume figures.
 
 ## Scanning a whole disk
 
