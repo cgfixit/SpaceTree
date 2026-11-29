@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-use spacetree::{format_scan, scan, sort_tree, Node, SortColumn};
+use spacetree::{format_scan, scan, sort_tree, Node, ScanResult, SortColumn};
 
 struct Fixture {
     root: PathBuf,
@@ -657,4 +657,111 @@ fn empty_directory_is_complete() {
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("incomplete"));
+}
+
+/// Sibling and cousin directories share one inode. The earlier path keeps the
+/// allocated bytes on every run, with one worker and with several.
+#[test]
+fn shared_hard_link_bytes_stay_on_the_earlier_path() {
+    let root = unique_dir();
+    let _guard = Fixture {
+        root: root.clone(),
+        alpha: 0,
+        beta: 0,
+        gamma: 0,
+    };
+    let early = root.join("a/file.dat");
+    let late = root.join("b/nested/file.dat");
+    fs::create_dir_all(early.parent().unwrap()).unwrap();
+    fs::create_dir_all(late.parent().unwrap()).unwrap();
+    let mut body = File::create(&early).unwrap();
+    body.write_all(&vec![7u8; 1024 * 1024]).unwrap();
+    body.sync_all().unwrap();
+    drop(body);
+    fs::hard_link(&early, &late).unwrap();
+    fs::write(root.join("a/note.txt"), vec![1u8; 4096]).unwrap();
+    fs::write(root.join("b/nested/note.txt"), vec![2u8; 4096]).unwrap();
+
+    let shared = allocated(&early);
+    let note_a = allocated(&root.join("a/note.txt"));
+    let note_b = allocated(&root.join("b/nested/note.txt"));
+    assert!(shared > note_a.max(note_b));
+    let logical_shared = fs::metadata(&early).unwrap().len();
+
+    let expect = |result: &ScanResult| {
+        let a = child(&result.root, "a");
+        let b = child(&result.root, "b");
+        let nested = child(b, "nested");
+        let early_file = child(a, "file.dat");
+        let late_file = child(nested, "file.dat");
+        assert_eq!(early_file.size, shared, "earlier path keeps the inode");
+        assert_eq!(late_file.size, 0, "later path counts the shared inode once");
+        assert_eq!(early_file.logical, logical_shared);
+        assert_eq!(late_file.logical, logical_shared);
+        assert_eq!(early_file.color_ext, "dat");
+        assert_eq!(late_file.color_ext, "dat");
+        assert_eq!(a.size, shared + note_a);
+        assert_eq!(nested.size, note_b);
+        assert_eq!(b.size, note_b);
+        assert_eq!(result.root.size, shared + note_a + note_b);
+        assert_eq!(result.root.files, 4);
+        assert_eq!(a.files, 2);
+        assert_eq!(b.files, 2);
+        assert_eq!(result.root.logical, logical_shared * 2 + 4096 * 2);
+        assert_eq!(a.color_ext, "dat");
+        assert_eq!(b.color_ext, "txt");
+        assert_eq!(nested.color_ext, "txt");
+        assert_eq!(result.error_count, 0);
+    };
+
+    for _ in 0..24 {
+        expect(&scan(&root).unwrap());
+    }
+
+    let root_bytes = shared + note_a + note_b;
+    for threads in ["1", "8"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_spacetree"))
+            .env("RAYON_NUM_THREADS", threads)
+            .arg("--scan")
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "threads={threads}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains(&format!("root_size_bytes={root_bytes}")),
+            "threads={threads}: {text}"
+        );
+        assert_eq!(
+            report_dir_size(&text, "a"),
+            root_bytes - note_b,
+            "threads={threads}: {text}"
+        );
+        assert_eq!(report_dir_size(&text, "b"), note_b, "threads={threads}");
+        assert_eq!(
+            report_dir_size(&text, "nested"),
+            note_b,
+            "threads={threads}"
+        );
+    }
+}
+
+fn report_dir_size(report: &str, name: &str) -> u64 {
+    report
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let size: u64 = parts.next()?.parse().ok()?;
+            let _percent = parts.next()?;
+            let _modified = parts.next()?;
+            let _created = parts.next()?;
+            let kind = parts.next()?;
+            let got = parts.next()?;
+            (kind == "dir" && got == name).then_some(size)
+        })
+        .unwrap_or_else(|| panic!("missing dir {name} in {report}"))
 }
