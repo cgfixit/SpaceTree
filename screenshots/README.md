@@ -6,7 +6,7 @@ The other PNGs are renders of the current UI on a synthetic tree (`/Users/demo/S
 
 ```bash
 python3 scripts/make-synthetic-tree.py /Users/demo/Synthetic
-python3 scripts/capture-screenshots.py target/debug/spacetree /Users/demo/Synthetic screenshots
+python3 scripts/capture-screenshots.py --replace target/debug/spacetree /Users/demo/Synthetic screenshots
 ```
 
 (needs Xvfb, ImageMagick `import`, `pip install python-xlib pillow`; the capture script frames each new capture)
