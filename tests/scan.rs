@@ -711,6 +711,7 @@ fn shared_hard_link_bytes_stay_on_the_earlier_path() {
         assert_eq!(a.color_ext, "dat");
         assert_eq!(b.color_ext, "txt");
         assert_eq!(nested.color_ext, "txt");
+        assert_eq!(result.root.color_ext, "dat");
         assert_eq!(result.error_count, 0);
     };
 
