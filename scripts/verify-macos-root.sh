@@ -29,6 +29,15 @@ if [ -z "$root" ] || [ -z "$used" ] || [ -z "$disk" ] || [ -z "$hidden" ]; then
   exit 1
 fi
 
+# TEMP-DIAG (remove before merge): what a firmlinked folder looks like here.
+for p in / /Users /Library /System/Volumes/Data/Users; do
+  echo "diag  stat $p: $(stat -f 'dev=%d ino=%i type=%HT flags=%Sf' "$p" 2>&1)"
+done
+echo "diag  ls -la /Users: $(ls -la /Users 2>&1 | tr '\n' '|')"
+"$bin" --scan /Users --depth 1 2>&1 | head -8 | sed 's/^/diag  scan \/Users: /'
+awk '/^  [^ ]/ { top = $6 } /^    [^ ]/ && (top == "Users" || top == "Library") { print "diag  " top ": " $0 }' "$out" | head -20
+grep -E '^ *[0-9]+ +[0-9.]+ .* (Users|Library)$' "$out" | head -4 | sed 's/^/diag  row: /'
+
 # Rows are indented two spaces per level; the name is everything after the kind.
 echo "info  top-level rows:"
 awk '/^  [^ ]/ { n = $6; for (i = 7; i <= NF; i++) n = n " " $i; printf "info    %15s  %s\n", $1, n }' "$out"
