@@ -1062,11 +1062,6 @@ impl Drop for DirFd {
 
 fn open_dir(path: &Path, dev: u64, ino: u64) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    // No O_NOFOLLOW: on APFS it does not follow a firmlink either. `/Users`,
-    // `/Applications`, `/Library`, ... then open as the empty placeholders on
-    // the System volume, with the identity the listing reported, and a scan
-    // of `/` finds nothing in them and no error. The checks below catch a
-    // symlink swapped in after the listing instead.
     let dir = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
@@ -1075,13 +1070,15 @@ fn open_dir(path: &Path, dev: u64, ino: u64) -> io::Result<fs::File> {
     if dev_id(&meta) == dev && meta.ino() == ino {
         return Ok(dir);
     }
-    // A different inode on the same volume means the name now points at
-    // another folder. On another volume it is a firmlink, which the listing
-    // reports by its System volume placeholder, unless the name is now a
-    // symlink. Mount points were skipped before this open.
-    let swapped = dev_id(&meta) == dev
-        || fs::symlink_metadata(path).map_or(true, |m| m.file_type().is_symlink());
-    if swapped {
+    // A firmlink (`/Users`, `/Library`, ... in a scan of `/`) is listed with
+    // its System volume placeholder's inode and opens as the Data volume
+    // folder, on the same device number. The name itself is a directory
+    // with the opened identity. A symlink swapped in after the listing is
+    // not, and neither is a folder that changed again since the open.
+    let firmlink = fs::symlink_metadata(path).is_ok_and(|now| {
+        now.file_type().is_dir() && dev_id(&now) == dev_id(&meta) && now.ino() == meta.ino()
+    });
+    if !firmlink {
         return Err(io::Error::other("directory changed during scan"));
     }
     Ok(dir)
