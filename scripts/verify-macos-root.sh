@@ -60,6 +60,25 @@ else
   fail=1
 fi
 
+# The other direction: firmlinked folders (/Users, /Applications, /Library)
+# live on the Data volume. If the walk stops at them, Hidden space swallows
+# nearly everything and every check above still passes.
+if [ "$walked" -ge $((disk / 2)) ]; then
+  printf 'ok    %-36s %s >= half of %s\n' "files reach the firmlinked folders" "$walked" "$disk"
+else
+  printf 'FAIL  %-36s walked %s on disk %s\n' "files reach the firmlinked folders" "$walked" "$disk"
+  fail=1
+fi
+for name in Users Library; do
+  bytes=$(awk -v n="$name" '/^  [^ ]/ && $6 == n && NF == 6 { print $1; exit }' "$out")
+  if [ -n "$bytes" ] && [ "$bytes" -gt 0 ]; then
+    printf 'ok    %-36s %s\n' "firmlinked /$name walked" "$bytes"
+  else
+    printf 'FAIL  %-36s %s\n' "firmlinked /$name walked" "${bytes:-missing}"
+    fail=1
+  fi
+done
+
 # Hidden space splits into what lies outside this volume group's own used
 # figure (the container's other volumes) and what the walk missed on it.
 outside=$(field hidden_outside_bytes)

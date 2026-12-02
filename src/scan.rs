@@ -1068,7 +1068,13 @@ fn open_dir(path: &Path, root: bool, dev: u64, ino: u64) -> io::Result<fs::File>
         .custom_flags(flags)
         .open(path)?;
     let meta = dir.metadata()?;
-    if dev_id(&meta) != dev || meta.ino() != ino {
+    // A different inode on the same volume means the name now points at
+    // another folder. A different volume is a firmlink: `/Users` is listed on
+    // the System volume and opens on the Data volume. Mount points were
+    // skipped before this open, and a folder cannot be renamed across
+    // volumes, so treating every volume change as a swap would drop
+    // `/Users`, `/Applications`, `/Library`, `/private`, ... from a scan of `/`.
+    if dev_id(&meta) == dev && meta.ino() != ino {
         return Err(io::Error::other("directory changed during scan"));
     }
     Ok(dir)
@@ -1488,16 +1494,20 @@ struct SharedLeaf {
 #[derive(Default)]
 struct SharedBook {
     leaves: Mutex<Vec<SharedLeaf>>,
-    /// Extension totals for directories that contain a candidate. Candidate
+    /// Extension totals for directories that contain a candidate, per phase,
+    /// keyed by the folder's child indexes from its walk root. Candidate
     /// bytes are not in the totals yet.
-    exts: Mutex<HashMap<(u8, PathBuf), BTreeMap<String, ExtSum>>>,
+    exts: Mutex<[ExtBook; 2]>,
 }
+
+/// Extension totals of folders that hold a candidate, and whether settling
+/// added bytes to them.
+type ExtBook = HashMap<Vec<u32>, (BTreeMap<String, ExtSum>, bool)>;
 
 /// Where a leaf sits, and the books that account for it.
 struct LeafPlace<'a> {
     volume_total: u64,
     clones: &'a CloneBook,
-    shared: &'a SharedBook,
     errors: &'a AtomicU64,
     phase: u8,
     /// Child indexes from the walk root down to this leaf's parent.
@@ -1506,18 +1516,20 @@ struct LeafPlace<'a> {
 }
 
 impl SharedBook {
-    fn record(&self, leaf: SharedLeaf) {
+    /// One lock per folder, not per file: on `/` most files can be candidates.
+    fn record(&self, leaves: &mut Vec<SharedLeaf>) {
+        if leaves.is_empty() {
+            return;
+        }
         self.leaves
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(leaf);
+            .append(leaves);
     }
 
-    fn store_ext(&self, phase: u8, path: &Path, totals: &BTreeMap<String, ExtSum>) {
-        self.exts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((phase, path.to_path_buf()), totals.clone());
+    fn store_ext(&self, phase: u8, at: Vec<u32>, totals: BTreeMap<String, ExtSum>) {
+        self.exts.lock().unwrap_or_else(|e| e.into_inner())[usize::from(phase.min(1))]
+            .insert(at, (totals, false));
     }
 
     /// Assign shared bytes onto `main` (phase 0) and `data` (phase 1).
@@ -1538,7 +1550,8 @@ impl SharedBook {
         if leaves.is_empty() {
             return;
         }
-        leaves.sort_by(|a, b| {
+        // Keys are unique: no two leaves of one phase share a path.
+        leaves.par_sort_unstable_by(|a, b| {
             a.phase
                 .cmp(&b.phase)
                 .then_with(|| {
@@ -1549,7 +1562,7 @@ impl SharedBook {
                 })
                 .then_with(|| a.at.cmp(&b.at))
         });
-        let mut exts = {
+        let [mut main_exts, mut data_exts] = {
             let mut guard = self.exts.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
@@ -1563,9 +1576,10 @@ impl SharedBook {
                 leaf,
                 accounted_size(leaf, clones),
                 volume_total,
-                &mut exts,
+                &mut main_exts,
             );
         }
+        recolor(main, &main_exts);
         if let Some(data) = data {
             for leaf in &leaves[split..] {
                 if leaf.phase != 1 {
@@ -1576,9 +1590,10 @@ impl SharedBook {
                     leaf,
                     accounted_size(leaf, clones),
                     volume_total,
-                    &mut exts,
+                    &mut data_exts,
                 );
             }
+            recolor(data, &data_exts);
         }
     }
 }
@@ -1625,68 +1640,62 @@ fn accounted_size(leaf: &SharedLeaf, clones: &CloneBook) -> u64 {
     size
 }
 
-fn credit(
-    tree: &mut Node,
-    leaf: &SharedLeaf,
-    size: u64,
-    volume_total: u64,
-    exts: &mut HashMap<(u8, PathBuf), BTreeMap<String, ExtSum>>,
-) {
+fn credit(tree: &mut Node, leaf: &SharedLeaf, size: u64, volume_total: u64, exts: &mut ExtBook) {
     if size == 0 {
         return;
     }
     // `at` is empty only for a walk root, which is a directory. The last
     // index is the file itself; every node above it is a directory whose
-    // dominant extension can change when these bytes land.
-    touch(tree, size, volume_total, exts, leaf, true);
+    // extension totals gain these bytes.
+    add_size(tree, size, volume_total);
+    add_ext(exts, &[], &leaf.ext, size);
     let mut node = tree;
     for (depth, &index) in leaf.at.iter().enumerate() {
         node = &mut node.children[index as usize];
-        touch(
-            node,
-            size,
-            volume_total,
-            exts,
-            leaf,
-            depth + 1 != leaf.at.len(),
+        add_size(node, size, volume_total);
+        if depth + 1 != leaf.at.len() {
+            add_ext(exts, &leaf.at[..=depth], &leaf.ext, size);
+        }
+    }
+}
+
+fn add_size(node: &mut Node, size: u64, volume_total: u64) {
+    node.size = node.size.saturating_add(size);
+    node.percent_of_disk = percent_of_disk(node.size, volume_total);
+}
+
+/// Count `size` more bytes of `ext` in the folder at `at`. Its dominant
+/// extension is picked once, in [`recolor`], not once per file.
+fn add_ext(exts: &mut ExtBook, at: &[u32], ext: &str, size: u64) {
+    let Some((map, touched)) = exts.get_mut(at) else {
+        return;
+    };
+    *touched = true;
+    if let Some(entry) = map.get_mut(ext) {
+        entry.physical = entry.physical.saturating_add(size);
+    } else {
+        map.insert(
+            ext.to_string(),
+            ExtSum {
+                physical: size,
+                files: 0,
+            },
         );
     }
 }
 
-fn touch(
-    node: &mut Node,
-    size: u64,
-    volume_total: u64,
-    exts: &mut HashMap<(u8, PathBuf), BTreeMap<String, ExtSum>>,
-    leaf: &SharedLeaf,
-    directory: bool,
-) {
-    node.size = node.size.saturating_add(size);
-    node.percent_of_disk = percent_of_disk(node.size, volume_total);
-    if !directory {
-        return;
+/// Set the dominant extension of every folder that settling added bytes to.
+fn recolor(tree: &mut Node, exts: &ExtBook) {
+    for (at, (map, touched)) in exts {
+        if !touched {
+            continue;
+        }
+        let mut node = &mut *tree;
+        for &index in at {
+            node = &mut node.children[index as usize];
+        }
+        node.color_ext = dominant_ext(map);
     }
-    let path = node.path.clone();
-    if let Some(color) = revised_ext(exts, leaf.phase, &path, &leaf.ext, size) {
-        node.color_ext = color;
-    }
-}
-
-fn revised_ext(
-    exts: &mut HashMap<(u8, PathBuf), BTreeMap<String, ExtSum>>,
-    phase: u8,
-    path: &Path,
-    ext: &str,
-    size: u64,
-) -> Option<String> {
-    let key = (phase, path.to_path_buf());
-    let map = exts.get_mut(&key)?;
-    let entry = map.entry(ext.to_string()).or_insert(ExtSum {
-        physical: 0,
-        files: 0,
-    });
-    entry.physical = entry.physical.saturating_add(size);
-    Some(dominant_ext(map))
 }
 
 fn note_file(map: &mut BTreeMap<String, ExtSum>, name: &str, physical: u64) -> String {
@@ -1705,7 +1714,7 @@ fn leaf_from_bulk(
     ent: &BulkEnt,
     by_ext: &mut BTreeMap<String, ExtSum>,
     place: &LeafPlace<'_>,
-) -> (Node, bool) {
+) -> (Node, Option<SharedLeaf>) {
     let name = ent.name.to_string_lossy().into_owned();
     let symlink = ent.objtype == VLNK;
     let (logical, mut size, clone_id) = if ent.has_sizes && !symlink {
@@ -1721,7 +1730,7 @@ fn leaf_from_bulk(
         place.errors.fetch_add(1, Ordering::Relaxed);
         (0, 0, None)
     };
-    let mut deferred = false;
+    let mut deferred = None;
     if !symlink && shared_candidate(ent.nlink, size, ent.private_size, clone_id) {
         let extents = if ent.private_size.is_some_and(|private| private < size) {
             physical_extents(&path)
@@ -1730,7 +1739,7 @@ fn leaf_from_bulk(
         };
         let mut at = place.at.to_vec();
         at.push(place.index);
-        place.shared.record(SharedLeaf {
+        deferred = Some(SharedLeaf {
             phase: place.phase,
             path: path.clone(),
             at,
@@ -1744,7 +1753,6 @@ fn leaf_from_bulk(
             ext: ext_key(&name),
         });
         size = 0;
-        deferred = true;
     } else if !symlink {
         // Not shared. A repeated clone id on a fully private file still counts
         // once; hard links and partial clones were deferred above.
@@ -1881,7 +1889,7 @@ impl Walk<'_> {
 
     fn dir(&self, path: &Path, meta: &Metadata) -> io::Result<(Node, BTreeMap<String, ExtSum>)> {
         insert_seen(self.seen, dev_id(meta), meta.ino());
-        let (node, totals, _) = self.dir_known(
+        let (node, totals, deferred) = self.dir_known(
             path,
             meta.modified().ok(),
             meta.created().ok(),
@@ -1889,6 +1897,10 @@ impl Walk<'_> {
             meta.ino(),
             &[],
         )?;
+        if deferred {
+            self.shared
+                .store_ext(self.phase, Vec::new(), totals.clone());
+        }
         Ok((node, totals))
     }
 
@@ -1905,6 +1917,7 @@ impl Walk<'_> {
         let mut by_ext: BTreeMap<String, ExtSum> = BTreeMap::new();
         let mut subdirs = Vec::new();
         let mut deferred = false;
+        let mut shared_leaves = Vec::new();
         let entries = match open_dir(path, path == self.scan_root, dev, ino)
             .and_then(|dir| list_bulk(&dir, self.errors))
         {
@@ -1943,17 +1956,20 @@ impl Walk<'_> {
                 let place = LeafPlace {
                     volume_total: self.volume_total,
                     clones: self.clones,
-                    shared: self.shared,
                     errors: self.errors,
                     phase: self.phase,
                     at,
                     index,
                 };
                 let (node, shared_leaf) = leaf_from_bulk(child, &ent, &mut by_ext, &place);
-                deferred |= shared_leaf;
+                if let Some(leaf) = shared_leaf {
+                    shared_leaves.push(leaf);
+                    deferred = true;
+                }
                 children.push(node);
             }
         }
+        self.shared.record(&mut shared_leaves);
         let base = u32::try_from(children.len()).unwrap_or(u32::MAX);
         let nested: Vec<(Node, BTreeMap<String, ExtSum>, bool)> = subdirs
             .into_par_iter()
@@ -1971,13 +1987,17 @@ impl Walk<'_> {
                 )
             })
             .collect::<io::Result<_>>()?;
-        for (node, totals, child_deferred) in nested {
-            deferred |= child_deferred;
-            merge_ext(&mut by_ext, totals);
+        for (i, (node, totals, child_deferred)) in nested.into_iter().enumerate() {
+            merge_ext(&mut by_ext, &totals);
+            if child_deferred {
+                // The parent keeps the child's totals for settling: moved,
+                // not cloned, since the parent no longer needs them.
+                let mut child_at = at.to_vec();
+                child_at.push(base.saturating_add(u32::try_from(i).unwrap_or(u32::MAX)));
+                self.shared.store_ext(self.phase, child_at, totals);
+                deferred = true;
+            }
             children.push(node);
-        }
-        if deferred {
-            self.shared.store_ext(self.phase, path, &by_ext);
         }
         let size = children
             .iter()
@@ -2008,14 +2028,14 @@ impl Walk<'_> {
     }
 }
 
-fn merge_ext(into: &mut BTreeMap<String, ExtSum>, from: BTreeMap<String, ExtSum>) {
+fn merge_ext(into: &mut BTreeMap<String, ExtSum>, from: &BTreeMap<String, ExtSum>) {
     for (key, sum) in from {
-        let entry = into.entry(key).or_insert(ExtSum {
-            physical: 0,
-            files: 0,
-        });
-        entry.physical = entry.physical.saturating_add(sum.physical);
-        entry.files = entry.files.saturating_add(sum.files);
+        if let Some(entry) = into.get_mut(key) {
+            entry.physical = entry.physical.saturating_add(sum.physical);
+            entry.files = entry.files.saturating_add(sum.files);
+        } else {
+            into.insert(key.clone(), sum.clone());
+        }
     }
 }
 
