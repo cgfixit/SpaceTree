@@ -1060,21 +1060,28 @@ impl Drop for DirFd {
     }
 }
 
-fn open_dir(path: &Path, root: bool, dev: u64, ino: u64) -> io::Result<fs::File> {
+fn open_dir(path: &Path, dev: u64, ino: u64) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let flags = libc::O_DIRECTORY | if root { 0 } else { libc::O_NOFOLLOW };
+    // No O_NOFOLLOW: on APFS it does not follow a firmlink either. `/Users`,
+    // `/Applications`, `/Library`, ... then open as the empty placeholders on
+    // the System volume, with the identity the listing reported, and a scan
+    // of `/` finds nothing in them and no error. The checks below catch a
+    // symlink swapped in after the listing instead.
     let dir = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(flags)
+        .custom_flags(libc::O_DIRECTORY)
         .open(path)?;
     let meta = dir.metadata()?;
+    if dev_id(&meta) == dev && meta.ino() == ino {
+        return Ok(dir);
+    }
     // A different inode on the same volume means the name now points at
-    // another folder. A different volume is a firmlink: `/Users` is listed on
-    // the System volume and opens on the Data volume. Mount points were
-    // skipped before this open, and a folder cannot be renamed across
-    // volumes, so treating every volume change as a swap would drop
-    // `/Users`, `/Applications`, `/Library`, `/private`, ... from a scan of `/`.
-    if dev_id(&meta) == dev && meta.ino() != ino {
+    // another folder. On another volume it is a firmlink, which the listing
+    // reports by its System volume placeholder, unless the name is now a
+    // symlink. Mount points were skipped before this open.
+    let swapped = dev_id(&meta) == dev
+        || fs::symlink_metadata(path).map_or(true, |m| m.file_type().is_symlink());
+    if swapped {
         return Err(io::Error::other("directory changed during scan"));
     }
     Ok(dir)
@@ -1918,9 +1925,7 @@ impl Walk<'_> {
         let mut subdirs = Vec::new();
         let mut deferred = false;
         let mut shared_leaves = Vec::new();
-        let entries = match open_dir(path, path == self.scan_root, dev, ino)
-            .and_then(|dir| list_bulk(&dir, self.errors))
-        {
+        let entries = match open_dir(path, dev, ino).and_then(|dir| list_bulk(&dir, self.errors)) {
             Ok(entries) => entries,
             Err(err) if path == self.scan_root => return Err(err),
             Err(err) => {
@@ -2177,6 +2182,23 @@ mod volume_tests {
 #[cfg(test)]
 mod whole_volume_tests {
     use super::*;
+
+    #[test]
+    fn open_dir_refuses_a_folder_swapped_for_a_symlink() {
+        let dir = temp_tree();
+        let (listed, other) = (dir.join("listed"), dir.join("other"));
+        fs::create_dir_all(&listed).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let meta = fs::metadata(&listed).unwrap();
+        assert!(open_dir(&listed, dev_id(&meta), meta.ino()).is_ok());
+        // After the listing, the name becomes a symlink to another folder on
+        // the same volume. Following it must not walk that folder instead.
+        fs::remove_dir(&listed).unwrap();
+        std::os::unix::fs::symlink(&other, &listed).unwrap();
+        let swapped = open_dir(&listed, dev_id(&meta), meta.ino());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(swapped.is_err());
+    }
 
     fn temp_tree() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
