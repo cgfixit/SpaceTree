@@ -48,9 +48,6 @@ struct CloneBook {
     ids: Mutex<HashSet<(u64, u64)>>,
     /// Files with more than one name already counted, by device and inode.
     links: Mutex<HashSet<(u64, u64)>>,
-    /// Physical ranges counted for files that share some extents. A clone
-    /// rewritten in part gets a new id but keeps most of its blocks shared.
-    extents: Mutex<ExtentLedger>,
 }
 
 impl CloneBook {
@@ -69,22 +66,6 @@ impl CloneBook {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((dev, ino))
-    }
-
-    /// Allocated bytes of a file that shares extents, minus the bytes of its
-    /// extents another file already counted. Unreadable extents keep `size`.
-    fn unshared(&self, path: &Path, dev: u64, size: u64) -> u64 {
-        match physical_extents(path) {
-            Some(ranges) => {
-                let counted = self
-                    .extents
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .claim(dev, &ranges);
-                size.saturating_sub(counted)
-            }
-            None => size,
-        }
     }
 }
 
@@ -1481,9 +1462,6 @@ struct SharedLeaf {
     clone_id: Option<u64>,
     alloc: u64,
     private_size: Option<u64>,
-    /// Extents prefetched while walking, for a file whose private size is
-    /// below its allocation. `None` means the map could not be read.
-    extents: Option<Vec<(u64, u64)>>,
     ext: String,
 }
 
@@ -1570,33 +1548,48 @@ impl SharedBook {
             let mut guard = self.exts.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        let split = leaves
+        // Which name keeps a hard link's or a clone id's bytes depends only on
+        // the order, not on I/O. Decide that first, so extents are read only
+        // for files that keep bytes and share blocks, never for a later name
+        // or a repeated clone. The reads run in parallel; the claims stay in
+        // order.
+        let owners: Vec<bool> = leaves.iter().map(|leaf| owns_bytes(leaf, clones)).collect();
+        let extents: Vec<Option<Vec<(u64, u64)>>> = leaves
+            .par_iter()
+            .zip(owners.par_iter())
+            .map(|(leaf, &owner)| {
+                if owner && partly_shared(leaf) {
+                    physical_extents(&leaf.path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut ledger = ExtentLedger::default();
+        let sizes = leaves
             .iter()
-            .position(|leaf| leaf.phase > 0)
-            .unwrap_or(leaves.len());
-        for leaf in &leaves[..split] {
-            credit(
-                main,
-                leaf,
-                accounted_size(leaf, clones),
-                volume_total,
-                &mut main_exts,
-            );
+            .zip(owners)
+            .zip(&extents)
+            .map(|((leaf, owner), ranges)| {
+                match (owner, ranges) {
+                    (false, _) => 0,
+                    // Unreadable extents keep the whole allocation.
+                    (true, Some(ranges)) if partly_shared(leaf) => {
+                        leaf.alloc.saturating_sub(ledger.claim(leaf.dev, ranges))
+                    }
+                    (true, _) => leaf.alloc,
+                }
+            });
+        let mut data = data;
+        for (leaf, size) in leaves.iter().zip(sizes) {
+            match (leaf.phase, data.as_deref_mut()) {
+                (0, _) => credit(main, leaf, size, volume_total, &mut main_exts),
+                (1, Some(data)) => credit(data, leaf, size, volume_total, &mut data_exts),
+                _ => {}
+            }
         }
         recolor(main, &main_exts);
         if let Some(data) = data {
-            for leaf in &leaves[split..] {
-                if leaf.phase != 1 {
-                    continue;
-                }
-                credit(
-                    data,
-                    leaf,
-                    accounted_size(leaf, clones),
-                    volume_total,
-                    &mut data_exts,
-                );
-            }
             recolor(data, &data_exts);
         }
     }
@@ -1619,29 +1612,22 @@ fn shared_candidate(
         || (private_size.is_none() && clone_id.is_some())
 }
 
-fn accounted_size(leaf: &SharedLeaf, clones: &CloneBook) -> u64 {
+/// False for a later name of a hard-linked file or a later file of a clone
+/// id: an earlier one in settle order already holds its bytes.
+fn owns_bytes(leaf: &SharedLeaf, clones: &CloneBook) -> bool {
     if leaf.nlink > 1 && !clones.first_link(leaf.dev, leaf.ino) {
-        return 0;
+        return false;
     }
-    if leaf
+    !leaf
         .clone_id
         .is_some_and(|id| !clones.first_of_id(leaf.dev, id))
-    {
-        return 0;
-    }
-    let mut size = leaf.alloc;
-    if leaf.private_size.is_some_and(|private| private < size) {
-        let Some(ranges) = &leaf.extents else {
-            return size;
-        };
-        let counted = clones
-            .extents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .claim(leaf.dev, ranges);
-        size = size.saturating_sub(counted);
-    }
-    size
+}
+
+/// True when some of the file's blocks may belong to another file, so its
+/// physical extents decide how many bytes it keeps.
+fn partly_shared(leaf: &SharedLeaf) -> bool {
+    leaf.private_size
+        .is_some_and(|private| private < leaf.alloc)
 }
 
 fn credit(tree: &mut Node, leaf: &SharedLeaf, size: u64, volume_total: u64, exts: &mut ExtBook) {
@@ -1736,11 +1722,6 @@ fn leaf_from_bulk(
     };
     let mut deferred = None;
     if !symlink && shared_candidate(ent.nlink, size, ent.private_size, clone_id) {
-        let extents = if ent.private_size.is_some_and(|private| private < size) {
-            physical_extents(&path)
-        } else {
-            None
-        };
         let mut at = place.at.to_vec();
         at.push(place.index);
         deferred = Some(SharedLeaf {
@@ -1753,20 +1734,13 @@ fn leaf_from_bulk(
             clone_id,
             alloc: size,
             private_size: ent.private_size,
-            extents,
             ext: ext_key(&name),
         });
         size = 0;
-    } else if !symlink {
+    } else if !symlink && clone_id.is_some_and(|id| !place.clones.first_of_id(ent.dev, id)) {
         // Not shared. A repeated clone id on a fully private file still counts
         // once; hard links and partial clones were deferred above.
-        if ent.nlink > 1 && !place.clones.first_link(ent.dev, ent.ino) {
-            size = 0;
-        } else if clone_id.is_some_and(|id| !place.clones.first_of_id(ent.dev, id)) {
-            size = 0;
-        } else if ent.private_size.is_some_and(|private| private < size) {
-            size = place.clones.unshared(&path, ent.dev, size);
-        }
+        size = 0;
     }
     let color_ext = note_file(by_ext, &name, size);
     (
