@@ -78,7 +78,7 @@ jobs:
           base="$RUNNER_TEMP/base/target/release/spacetree"; fix=target/release/spacetree
           for p in / "$HOME"; do
             run warm "$base" "$p"
-            for i in 1 2 3; do run main "$base" "$p"; run fix "$fix" "$p"; done
+            for _ in 1 2 3; do run main "$base" "$p"; run fix "$fix" "$p"; done
           done
 
       - name: Reveal fixture paths in Finder and verify selection
