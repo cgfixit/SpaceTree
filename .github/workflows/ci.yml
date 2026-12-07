@@ -61,6 +61,26 @@ jobs:
         timeout-minutes: 25
         run: ./scripts/verify-macos-root.sh target/debug/spacetree
 
+      - name: TEMP same-runner A/B, main vs this branch (drop before merge)
+        if: runner.os == 'macOS'
+        timeout-minutes: 50
+        run: |
+          git fetch --depth=1 https://github.com/cgfixit/SpaceTree.git main
+          git worktree add "$RUNNER_TEMP/base" FETCH_HEAD
+          (cd "$RUNNER_TEMP/base" && cargo build --release --locked)
+          cargo build --release --locked
+          run() {
+            label=$1; bin=$2; path=$3
+            s=$(date +%s)
+            "$bin" --scan "$path" --depth 0 > "$RUNNER_TEMP/o" 2>/dev/null || true
+            echo "AB $label $path $(( $(date +%s) - s ))s $(grep -E '^(root_size_bytes|hidden_bytes)=' "$RUNNER_TEMP/o" | tr '\n' ' ')"
+          }
+          base="$RUNNER_TEMP/base/target/release/spacetree"; fix=target/release/spacetree
+          for p in / "$HOME"; do
+            run warm "$base" "$p"
+            for i in 1 2 3; do run main "$base" "$p"; run fix "$fix" "$p"; done
+          done
+
       - name: Reveal fixture paths in Finder and verify selection
         if: runner.os == 'macOS'
         timeout-minutes: 2
