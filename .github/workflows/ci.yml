@@ -61,30 +61,6 @@ jobs:
         timeout-minutes: 25
         run: ./scripts/verify-macos-root.sh target/debug/spacetree
 
-      - name: TEMP scan diagnostics (release, A/B)
-        if: runner.os == 'macOS'
-        timeout-minutes: 45
-        run: |
-          cargo build --release --locked
-          b=target/release/spacetree
-          run() {
-            label=$1; shift; path=$1; shift
-            s=$(date +%s)
-            env SPACETREE_SCAN_STATS=1 "$@" "$b" --scan "$path" --depth 0 > "$RUNNER_TEMP/o" 2> "$RUNNER_TEMP/e" || true
-            echo "RUN $label $path took $(( $(date +%s) - s ))s $(grep -E '^(root_size_bytes|hidden_bytes)=' "$RUNNER_TEMP/o" | tr '\n' ' ')"
-            grep STATS "$RUNNER_TEMP/e" | sed 's/^/    /'
-          }
-          run warm / 
-          for i in 1 2; do
-            run main / 
-            run lazy / SPACETREE_LAZY_EXTENTS=1
-          done
-          run warm "$HOME"
-          for i in 1 2; do
-            run main "$HOME"
-            run lazy "$HOME" SPACETREE_LAZY_EXTENTS=1
-          done
-
       - name: Reveal fixture paths in Finder and verify selection
         if: runner.os == 'macOS'
         timeout-minutes: 2
