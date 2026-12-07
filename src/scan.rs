@@ -74,7 +74,8 @@ impl CloneBook {
     /// Allocated bytes of a file that shares extents, minus the bytes of its
     /// extents another file already counted. Unreadable extents keep `size`.
     fn unshared(&self, path: &Path, dev: u64, size: u64) -> u64 {
-        match physical_extents(path) {
+        diag::add(&diag::UNSHARED, 1);
+        match timed_extents(path) {
             Some(ranges) => {
                 let counted = self
                     .extents
@@ -362,6 +363,7 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
         twin: None,
         phase: 0,
     };
+    let t_walk = std::time::Instant::now();
     let mut root = if lmeta.file_type().is_dir() {
         walk.dir(path, &lmeta)?.0
     } else if lmeta.file_type().is_symlink() {
@@ -377,6 +379,7 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
     // The boot volume is two volumes: `/` shows the Data volume only through
     // firmlinks (/Users, /Applications, ...). What the Data volume holds
     // outside them is used space too, reachable under its own mount point.
+    diag::dump("walk0", t_walk.elapsed().as_millis());
     let boot_root = real_root.as_deref().unwrap_or(path) == Path::new("/");
     // Both walks share one claim book. Settle only after the Data-only walk
     // has recorded its candidates, so phase 0 keeps bytes that a path sort
@@ -390,9 +393,11 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
             phase: 1,
             ..walk
         };
-        data_root = data.twin_root();
+        data_root = diag::time("walk1", || data.twin_root());
     }
-    shared.settle(&mut root, data_root.as_mut(), volume_total, &clones);
+    diag::time("settle", || {
+        shared.settle(&mut root, data_root.as_mut(), volume_total, &clones)
+    });
     if let Some(extra) = data_root.and_then(|node| present_data_only(node, volume_total)) {
         adopt(&mut root, extra, volume_total);
     }
@@ -1075,6 +1080,7 @@ fn open_dir(path: &Path, dev: u64, ino: u64) -> io::Result<fs::File> {
     // folder, on the same device number. The name itself is a directory
     // with the opened identity. A symlink swapped in after the listing is
     // not, and neither is a folder that changed again since the open.
+    diag::add(&diag::OPEN_FIRMLINK, 1);
     let firmlink = fs::symlink_metadata(path).is_ok_and(|now| {
         now.file_type().is_dir() && dev_id(&now) == dev_id(&meta) && now.ino() == meta.ino()
     });
@@ -1408,6 +1414,13 @@ fn list_bulk(dir: &fs::File, errors: &AtomicU64) -> io::Result<Vec<BulkEnt>> {
 
 /// Physical `(device offset, length)` ranges of a file's data, from
 /// `F_LOG2PHYS_EXT`. Holes are skipped. `None` when the file cannot be read.
+fn timed_extents(path: &Path) -> Option<Vec<(u64, u64)>> {
+    let t = std::time::Instant::now();
+    let out = physical_extents(path);
+    diag::add(&diag::EXT_NS, t.elapsed().as_nanos() as u64);
+    out
+}
+
 #[cfg(target_os = "macos")]
 fn physical_extents(path: &Path) -> Option<Vec<(u64, u64)>> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -1566,6 +1579,35 @@ impl SharedBook {
                 })
                 .then_with(|| a.at.cmp(&b.at))
         });
+        if diag::lazy() {
+            // Order-dependent checks first, without extents; then read the
+            // extents only for leaves that reach the claim, in parallel.
+            let saved_links = clones.links.lock().unwrap().clone();
+            let saved_ids = clones.ids.lock().unwrap().clone();
+            let need: Vec<bool> = leaves
+                .iter()
+                .map(|leaf| {
+                    if leaf.nlink > 1 && !clones.first_link(leaf.dev, leaf.ino) {
+                        return false;
+                    }
+                    if leaf.clone_id.is_some_and(|id| !clones.first_of_id(leaf.dev, id)) {
+                        return false;
+                    }
+                    leaf.private_size.is_some_and(|p| p < leaf.alloc)
+                })
+                .collect();
+            // Reset the books: accounted_size replays the same checks in order.
+            *clones.links.lock().unwrap() = saved_links;
+            *clones.ids.lock().unwrap() = saved_ids;
+            leaves
+                .par_iter_mut()
+                .zip(need.par_iter())
+                .filter(|(_, n)| **n)
+                .for_each(|(leaf, _)| {
+                    diag::add(&diag::EXT_SETTLE, 1);
+                    leaf.extents = timed_extents(&leaf.path);
+                });
+        }
         let [mut main_exts, mut data_exts] = {
             let mut guard = self.exts.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
@@ -1735,9 +1777,26 @@ fn leaf_from_bulk(
         (0, 0, None)
     };
     let mut deferred = None;
+    diag::add(&diag::FILES, 1);
+    if !symlink {
+        if ent.private_size.is_none() {
+            diag::add(&diag::PRIV_NONE, 1);
+        }
+        if clone_id.is_some() {
+            diag::add(&diag::CLONE_SOME, 1);
+        }
+        if ent.nlink > 1 {
+            diag::add(&diag::CAND_NLINK, 1);
+        } else if ent.private_size.is_some_and(|private| private < size) {
+            diag::add(&diag::CAND_PRIVATE, 1);
+        } else if ent.private_size.is_none() && clone_id.is_some() {
+            diag::add(&diag::CAND_NOPRIV_CLONE, 1);
+        }
+    }
     if !symlink && shared_candidate(ent.nlink, size, ent.private_size, clone_id) {
-        let extents = if ent.private_size.is_some_and(|private| private < size) {
-            physical_extents(&path)
+        let extents = if !diag::lazy() && ent.private_size.is_some_and(|private| private < size) {
+            diag::add(&diag::EXT_WALK, 1);
+            timed_extents(&path)
         } else {
             None
         };
@@ -1836,6 +1895,7 @@ impl Walk<'_> {
         let Ok(rel) = child.strip_prefix(own_root) else {
             return false;
         };
+        diag::add(&diag::TWIN_STATS, 1);
         match (fs::metadata(child), fs::metadata(twin_root.join(rel))) {
             (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
             _ => false,
@@ -1922,6 +1982,7 @@ impl Walk<'_> {
         let mut subdirs = Vec::new();
         let mut deferred = false;
         let mut shared_leaves = Vec::new();
+        diag::add(&diag::DIRS, 1);
         let entries = match open_dir(path, dev, ino).and_then(|dir| list_bulk(&dir, self.errors)) {
             Ok(entries) => entries,
             Err(err) if path == self.scan_root => return Err(err),
@@ -2544,5 +2605,50 @@ mod whole_volume_tests {
         } else {
             assert_eq!(by_access(DiskAccess::Denied), Refusal::Permissions);
         }
+    }
+}
+
+/// TEMPORARY scan diagnostics (SPACETREE_SCAN_STATS=1). Not for merge.
+pub(crate) mod diag {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static FILES: AtomicU64 = AtomicU64::new(0);
+    pub static DIRS: AtomicU64 = AtomicU64::new(0);
+    pub static PRIV_NONE: AtomicU64 = AtomicU64::new(0);
+    pub static CLONE_SOME: AtomicU64 = AtomicU64::new(0);
+    pub static CAND_NLINK: AtomicU64 = AtomicU64::new(0);
+    pub static CAND_PRIVATE: AtomicU64 = AtomicU64::new(0);
+    pub static CAND_NOPRIV_CLONE: AtomicU64 = AtomicU64::new(0);
+    pub static EXT_WALK: AtomicU64 = AtomicU64::new(0);
+    pub static EXT_SETTLE: AtomicU64 = AtomicU64::new(0);
+    pub static EXT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static UNSHARED: AtomicU64 = AtomicU64::new(0);
+    pub static TWIN_STATS: AtomicU64 = AtomicU64::new(0);
+    pub static OPEN_FIRMLINK: AtomicU64 = AtomicU64::new(0);
+    pub fn on() -> bool {
+        std::env::var_os("SPACETREE_SCAN_STATS").is_some()
+    }
+    pub fn lazy() -> bool {
+        std::env::var_os("SPACETREE_LAZY_EXTENTS").is_some()
+    }
+    pub fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Relaxed);
+    }
+    pub fn dump(label: &str, ms: u128) {
+        if !on() {
+            return;
+        }
+        let g = |c: &AtomicU64| c.load(Relaxed);
+        eprintln!(
+            "STATS {label} ms={ms} files={} dirs={} priv_none={} clone_some={} cand_nlink={} cand_private={} cand_nopriv_clone={} ext_walk={} ext_settle={} ext_ms={} unshared={} twin_stats={} open_firmlink={}",
+            g(&FILES), g(&DIRS), g(&PRIV_NONE), g(&CLONE_SOME), g(&CAND_NLINK), g(&CAND_PRIVATE),
+            g(&CAND_NOPRIV_CLONE), g(&EXT_WALK), g(&EXT_SETTLE), g(&EXT_NS) / 1_000_000, g(&UNSHARED),
+            g(&TWIN_STATS), g(&OPEN_FIRMLINK)
+        );
+    }
+    pub fn time<T>(label: &str, f: impl FnOnce() -> T) -> T {
+        let t = std::time::Instant::now();
+        let out = f();
+        dump(label, t.elapsed().as_millis());
+        out
     }
 }
