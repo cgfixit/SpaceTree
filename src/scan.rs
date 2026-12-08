@@ -70,22 +70,6 @@ impl CloneBook {
             .unwrap_or_else(|e| e.into_inner())
             .insert((dev, ino))
     }
-
-    /// Allocated bytes of a file that shares extents, minus the bytes of its
-    /// extents another file already counted. Unreadable extents keep `size`.
-    fn unshared(&self, path: &Path, dev: u64, size: u64) -> u64 {
-        match physical_extents(path) {
-            Some(ranges) => {
-                let counted = self
-                    .extents
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .claim(dev, &ranges);
-                size.saturating_sub(counted)
-            }
-            None => size,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -1012,6 +996,13 @@ const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
 const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
 #[cfg(target_os = "macos")]
 const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
+/// `ATTR_CMNEXT_EXT_FLAGS`: `u_int64_t` of `EF_*` flags.
+#[cfg(target_os = "macos")]
+const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
+/// `EF_MAY_SHARE_BLOCKS`: APFS set this file's was-cloned flag, so some of its
+/// blocks may belong to another file too.
+#[cfg(target_os = "macos")]
+const EF_MAY_SHARE_BLOCKS: u64 = 0x0000_0001;
 #[cfg(target_os = "macos")]
 const FSOPT_NOFOLLOW: u64 = 0x1;
 #[cfg(target_os = "macos")]
@@ -1044,8 +1035,13 @@ struct BulkEnt {
     /// Names this file has (`st_nlink`); 0 when unknown.
     nlink: u32,
     clone_id: Option<u64>,
-    /// Bytes not shared with any other clone (`ATTR_CMNEXT_PRIVATESIZE`).
+    /// Bytes that deleting the file would free (`ATTR_CMNEXT_PRIVATESIZE`).
+    /// Blocks a snapshot holds are not among them, so on a sealed System
+    /// volume or under a local snapshot this is below the allocation for
+    /// files that share nothing with another file.
     private_size: Option<u64>,
+    /// `EF_MAY_SHARE_BLOCKS`; `None` when the file system did not say.
+    may_share_blocks: Option<bool>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1105,7 +1101,7 @@ fn list_bulk_fd(fd: libc::c_int, errors: &AtomicU64) -> io::Result<Vec<BulkEnt>>
         volattr: 0,
         dirattr: 0,
         fileattr: ATTR_FILE_DATALENGTH | ATTR_FILE_ALLOCSIZE | ATTR_FILE_LINKCOUNT,
-        forkattr: ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID,
+        forkattr: ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS,
     };
     let mut buf = vec![0u8; 256 * 1024];
     let mut out = Vec::new();
@@ -1307,6 +1303,16 @@ fn parse_bulk_entry(buf: &[u8], start: usize) -> Option<(usize, BulkEnt)> {
         if id != 0 {
             clone_id = Some(id);
         }
+        o += 8;
+    }
+    let mut may_share_blocks = None;
+    if fork & ATTR_CMNEXT_EXT_FLAGS != 0 {
+        o = align4(o);
+        if o + 8 > rec.len() {
+            return None;
+        }
+        let flags = u64::from_ne_bytes(rec[o..o + 8].try_into().ok()?);
+        may_share_blocks = Some(flags & EF_MAY_SHARE_BLOCKS != 0);
     }
     Some((
         start + rec_len,
@@ -1323,6 +1329,7 @@ fn parse_bulk_entry(buf: &[u8], start: usize) -> Option<(usize, BulkEnt)> {
             nlink,
             clone_id,
             private_size,
+            may_share_blocks,
         },
     ))
 }
@@ -1401,6 +1408,7 @@ fn list_bulk(dir: &fs::File, errors: &AtomicU64) -> io::Result<Vec<BulkEnt>> {
             nlink: u32::try_from(meta.nlink()).unwrap_or(u32::MAX),
             clone_id: None,
             private_size: None,
+            may_share_blocks: None,
         });
     }
     Ok(out)
@@ -1481,8 +1489,8 @@ struct SharedLeaf {
     clone_id: Option<u64>,
     alloc: u64,
     private_size: Option<u64>,
-    /// Extents prefetched while walking, for a file whose private size is
-    /// below its allocation. `None` means the map could not be read.
+    /// Extents prefetched while walking, for a file that [`partly_shared`]
+    /// picks. `None` means none were read or the map could not be read.
     extents: Option<Vec<(u64, u64)>>,
     ext: String,
 }
@@ -1610,13 +1618,23 @@ impl SharedBook {
 /// when the bulk listing did not return one.
 fn shared_candidate(
     nlink: u32,
-    alloc: u64,
+    partly_shared: bool,
     private_size: Option<u64>,
     clone_id: Option<u64>,
 ) -> bool {
-    nlink > 1
-        || private_size.is_some_and(|private| private < alloc)
-        || (private_size.is_none() && clone_id.is_some())
+    nlink > 1 || partly_shared || (private_size.is_none() && clone_id.is_some())
+}
+
+/// True when some of the file's blocks may also belong to another file, so
+/// its physical extents decide how many bytes it keeps.
+///
+/// A private size below the allocation alone is not enough: blocks that a
+/// snapshot holds are not private either, which on `/` is every file of the
+/// sealed System volume. Reading extents for those finds nothing shared and
+/// costs an open and an `fcntl` loop per file. APFS flags a file that was
+/// ever cloned; a file system that does not report flags keeps the old test.
+fn partly_shared(alloc: u64, private_size: Option<u64>, may_share_blocks: Option<bool>) -> bool {
+    private_size.is_some_and(|private| private < alloc) && may_share_blocks != Some(false)
 }
 
 fn accounted_size(leaf: &SharedLeaf, clones: &CloneBook) -> u64 {
@@ -1631,6 +1649,7 @@ fn accounted_size(leaf: &SharedLeaf, clones: &CloneBook) -> u64 {
     }
     let mut size = leaf.alloc;
     if leaf.private_size.is_some_and(|private| private < size) {
+        // No extents: not partly shared, or unreadable. Keep the allocation.
         let Some(ranges) = &leaf.extents else {
             return size;
         };
@@ -1735,8 +1754,9 @@ fn leaf_from_bulk(
         (0, 0, None)
     };
     let mut deferred = None;
-    if !symlink && shared_candidate(ent.nlink, size, ent.private_size, clone_id) {
-        let extents = if ent.private_size.is_some_and(|private| private < size) {
+    let partly = partly_shared(size, ent.private_size, ent.may_share_blocks);
+    if !symlink && shared_candidate(ent.nlink, partly, ent.private_size, clone_id) {
+        let extents = if partly {
             physical_extents(&path)
         } else {
             None
@@ -1757,16 +1777,10 @@ fn leaf_from_bulk(
             ext: ext_key(&name),
         });
         size = 0;
-    } else if !symlink {
+    } else if !symlink && clone_id.is_some_and(|id| !place.clones.first_of_id(ent.dev, id)) {
         // Not shared. A repeated clone id on a fully private file still counts
         // once; hard links and partial clones were deferred above.
-        if ent.nlink > 1 && !place.clones.first_link(ent.dev, ent.ino) {
-            size = 0;
-        } else if clone_id.is_some_and(|id| !place.clones.first_of_id(ent.dev, id)) {
-            size = 0;
-        } else if ent.private_size.is_some_and(|private| private < size) {
-            size = place.clones.unshared(&path, ent.dev, size);
-        }
+        size = 0;
     }
     let color_ext = note_file(by_ext, &name, size);
     (
