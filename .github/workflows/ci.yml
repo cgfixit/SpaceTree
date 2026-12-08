@@ -61,7 +61,7 @@ jobs:
         timeout-minutes: 25
         run: ./scripts/verify-macos-root.sh target/debug/spacetree
 
-      - name: TEMP deferral cost on / (release, drop before merge)
+      - name: TEMP extent-flag A/B on / and ~ (release, drop before merge)
         if: runner.os == 'macOS'
         timeout-minutes: 60
         run: |
@@ -69,16 +69,20 @@ jobs:
           run() {
             label=$1; path=$2; shift 2
             s=$(date +%s)
-            env SPACETREE_SCAN_STATS=1 "$@" /usr/bin/time -l target/release/spacetree --scan "$path" --depth 0 > "$RUNNER_TEMP/o" 2> "$RUNNER_TEMP/e" || true
+            env SPACETREE_SCAN_STATS=1 "$@" /usr/bin/time -l target/release/spacetree --scan "$path" --depth 1 > "$RUNNER_TEMP/o" 2> "$RUNNER_TEMP/e" || true
             echo "AB $label $path $(( $(date +%s) - s ))s rss=$(awk '/maximum resident set size/ { print $1 }' "$RUNNER_TEMP/e") $(grep -E '^(root_size_bytes|hidden_bytes)=' "$RUNNER_TEMP/o" | tr '\n' ' ')"
-            grep STATS "$RUNNER_TEMP/e" | sed 's/^/    /'
+            grep 'STATS settle' "$RUNNER_TEMP/e" | sed 's/^/    /'
+            awk '/^  [^ ]/ { printf "      %15s  %s\n", $1, $6 }' "$RUNNER_TEMP/o"
           }
           run warm /
           for _ in 1 2 3; do
-            run defer /
-            run inline / SPACETREE_NO_DEFER=1
+            run flag /
+            run all /  SPACETREE_ALL_EXTENTS=1
           done
-          run defer "$HOME"
+          for _ in 1 2; do
+            run flag "$HOME"
+            run all "$HOME" SPACETREE_ALL_EXTENTS=1
+          done
 
       - name: Reveal fixture paths in Finder and verify selection
         if: runner.os == 'macOS'
