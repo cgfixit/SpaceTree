@@ -61,25 +61,6 @@ jobs:
         timeout-minutes: 25
         run: ./scripts/verify-macos-root.sh target/debug/spacetree
 
-      - name: TEMP deferral cost on / (release, drop before merge)
-        if: runner.os == 'macOS'
-        timeout-minutes: 60
-        run: |
-          cargo build --release --locked
-          run() {
-            label=$1; path=$2; shift 2
-            s=$(date +%s)
-            env SPACETREE_SCAN_STATS=1 "$@" /usr/bin/time -l target/release/spacetree --scan "$path" --depth 0 > "$RUNNER_TEMP/o" 2> "$RUNNER_TEMP/e" || true
-            echo "AB $label $path $(( $(date +%s) - s ))s rss=$(awk '/maximum resident set size/ { print $1 }' "$RUNNER_TEMP/e") $(grep -E '^(root_size_bytes|hidden_bytes)=' "$RUNNER_TEMP/o" | tr '\n' ' ')"
-            grep STATS "$RUNNER_TEMP/e" | sed 's/^/    /'
-          }
-          run warm /
-          for _ in 1 2 3; do
-            run defer /
-            run inline / SPACETREE_NO_DEFER=1
-          done
-          run defer "$HOME"
-
       - name: Reveal fixture paths in Finder and verify selection
         if: runner.os == 'macOS'
         timeout-minutes: 2
