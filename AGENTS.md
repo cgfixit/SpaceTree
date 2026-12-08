@@ -37,3 +37,4 @@ The canonical skill files live in `.claude/skills/`. `.agents/skills/` links to 
 - `space-tree-optimize` scopes and implements a requested quality improvement.
 - `space-tree-design` guides visual and interaction changes that make the app distinct and usable.
 - `space-tree-verify` selects checks for code, CLI, bundle, and native UI changes.
+- `verify-spacetree` launches and drives the built binary: CLI runs on synthetic fixtures and the egui window under Xvfb, with screenshots and transcripts kept in `target/verify-spacetree/<run>/evidence/`. Its `features/` directory is the maintained map of user-facing features and how to prove each one.

@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""Drive SpaceTree for verification: CLI runs and the egui window under Xvfb.
+
+Every command takes a RUN id. Its state lives in target/verify-spacetree/<RUN>/:
+  scratch/   fixture tree, the app's HOME, state.json   (removed by `down`)
+  evidence/  screenshots, CLI transcripts, actions.log  (kept by `down`)
+
+usage:
+  st-verify fixture RUN                  synthetic tree at RUN/scratch/Synthetic; prints its path
+  st-verify ollama-fixture RUN           synthetic Ollama store at RUN/scratch/ollama/models; prints it
+  st-verify cli RUN NAME -- ARGS...      run the binary; writes evidence/NAME.{cmd,stdout,stderr,exit}
+  st-verify up RUN [--scan PATH]         own Xvfb display + the app (autoscan PATH); waits until settled
+  st-verify doctor RUN                   read-only: is this instance ours, alive, current and settled?
+  st-verify move RUN X Y                 pointer to window coords (two motion events, wakes tooltips)
+  st-verify click RUN X Y [--double|--right]
+  st-verify type RUN TEXT                type literal text into the focused widget
+  st-verify key RUN KEY...               X keysym names; chords with '+': Return, Escape, ctrl+a
+  st-verify shot RUN NAME                wait for a settled frame, write evidence/NAME.png
+  st-verify down RUN                     stop what `up` started (by pid), delete scratch, keep evidence
+
+Env: ST_BIN overrides the binary (default <repo>/target/debug/spacetree).
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+W, H = 1200, 780
+TITLE = "SpaceTree"
+
+
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def paths(run):
+    if not run or "/" in run or run.startswith("."):
+        die("RUN must be a plain id such as 20261208-a")
+    base = os.path.join(REPO, "target", "verify-spacetree", run)
+    return {
+        "base": base,
+        "scratch": os.path.join(base, "scratch"),
+        "evidence": os.path.join(base, "evidence"),
+        "state": os.path.join(base, "scratch", "state.json"),
+    }
+
+
+def binary():
+    return os.path.abspath(os.environ.get("ST_BIN", os.path.join(REPO, "target", "debug", "spacetree")))
+
+
+def log(p, line):
+    os.makedirs(p["evidence"], exist_ok=True)
+    with open(os.path.join(p["evidence"], "actions.log"), "a") as f:
+        f.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+
+
+def load_state(p):
+    try:
+        with open(p["state"]) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        die(f"no instance for this run ({p['state']} missing): run `st-verify up` first")
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def git_rev():
+    r = subprocess.run(["git", "-C", REPO, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    dirty = subprocess.run(["git", "-C", REPO, "status", "--porcelain", "--", "src", "Cargo.toml", "Cargo.lock"],
+                           capture_output=True, text=True).stdout.strip()
+    return r.stdout.strip() + ("+dirty" if dirty else "")
+
+
+def stale_sources(bin_path):
+    """Sources newer than the binary: the build does not contain them."""
+    mtime = os.path.getmtime(bin_path)
+    newer = []
+    for top in ("src", "Cargo.toml", "Cargo.lock", "assets"):
+        root = os.path.join(REPO, top)
+        walk = [(root, [], [""])] if os.path.isfile(root) else os.walk(root)
+        for d, _dirs, files in walk:
+            for name in files:
+                f = os.path.join(d, name) if name else d
+                if os.path.getmtime(f) > mtime:
+                    newer.append(os.path.relpath(f, REPO))
+    return newer
+
+
+# ---- X helpers -------------------------------------------------------------
+
+def xdisplay(state):
+    try:
+        from Xlib import display
+    except ImportError:
+        die("python-xlib missing: pip install python-xlib")
+    return display.Display(state["display"])
+
+
+def find_window(d):
+    found = []
+
+    def visit(w):
+        try:
+            name = w.get_wm_name()
+            attrs = w.get_attributes()
+        except Exception:
+            return
+        if name == TITLE and attrs.map_state == 2:  # IsViewable
+            found.append(w)
+        try:
+            for c in w.query_tree().children:
+                visit(c)
+        except Exception:
+            pass
+
+    visit(d.screen().root)
+    return found[0] if found else None
+
+
+def frame_bytes(d):
+    root = d.screen().root
+    return root.get_image(0, 0, W, H, 2, 0xFFFFFFFF).data  # ZPixmap
+
+
+def settle(d, timeout=30.0, need=3):
+    """egui repaints only on change: N identical frames in a row means settled."""
+    last, same, start = None, 0, time.time()
+    while time.time() - start < timeout:
+        cur = frame_bytes(d)
+        same = same + 1 if cur == last else 0
+        if same >= need:
+            return True
+        last = cur
+        time.sleep(0.3)
+    return False
+
+
+def focus(d):
+    """No window manager runs on our display, so nothing ever gives the window
+    X input focus and winit drops every key. Give it focus explicitly."""
+    from Xlib import X
+    w = find_window(d)
+    if w is None:
+        die("no mapped SpaceTree window to focus")
+    w.set_input_focus(X.RevertToParent, X.CurrentTime)
+    d.sync()
+    time.sleep(0.2)
+
+
+def window_origin(d, w):
+    t = w.translate_coords(d.screen().root, 0, 0)
+    return -t.x, -t.y
+
+
+def pointer(d, state, x, y):
+    from Xlib import X
+    from Xlib.ext import xtest
+    ox, oy = state.get("origin", [0, 0])
+    xtest.fake_input(d, X.MotionNotify, x=ox + x, y=oy + y)
+    d.sync()
+
+
+def button(d, n, times=1):
+    from Xlib import X
+    from Xlib.ext import xtest
+    for _ in range(times):
+        xtest.fake_input(d, X.ButtonPress, n)
+        xtest.fake_input(d, X.ButtonRelease, n)
+        d.sync()
+        time.sleep(0.08)
+
+
+def keysym_of(token):
+    from Xlib import XK
+    if len(token) == 1:
+        return ord(token)  # Latin-1 keysyms equal their code points
+    ks = XK.string_to_keysym(token)
+    if ks == 0:
+        die(f"unknown key name {token!r} (use X keysym names: Return, Escape, BackSpace, Tab, a)")
+    return ks
+
+
+def press(d, keysyms_down, keysym):
+    from Xlib import X, XK
+    from Xlib.ext import xtest
+    kc = d.keysym_to_keycode(keysym)
+    if kc == 0:
+        die(f"no keycode for keysym {keysym:#x}")
+    shift = d.keycode_to_keysym(kc, 0) != keysym and d.keycode_to_keysym(kc, 1) == keysym
+    mods = [d.keysym_to_keycode(k) for k in keysyms_down]
+    if shift:
+        mods.append(d.keysym_to_keycode(XK.XK_Shift_L))
+    for m in mods:
+        xtest.fake_input(d, X.KeyPress, m)
+    xtest.fake_input(d, X.KeyPress, kc)
+    xtest.fake_input(d, X.KeyRelease, kc)
+    for m in reversed(mods):
+        xtest.fake_input(d, X.KeyRelease, m)
+    d.sync()
+    time.sleep(0.03)
+
+
+MODS = {"ctrl": "Control_L", "shift": "Shift_L", "alt": "Alt_L", "super": "Super_L"}
+
+
+# ---- commands --------------------------------------------------------------
+
+def cmd_fixture(p, _args):
+    tree = os.path.join(p["scratch"], "Synthetic")
+    os.makedirs(p["scratch"], exist_ok=True)
+    if os.path.exists(tree):
+        print(tree)
+        return
+    subprocess.run([sys.executable, os.path.join(REPO, "scripts", "make-synthetic-tree.py"), tree], check=True)
+    log(p, f"fixture {tree}")
+    print(tree)
+
+
+def cmd_ollama_fixture(p, _args):
+    """One model, one shared layer, one orphan blob. Names and digests are invented."""
+    models = os.path.join(p["scratch"], "ollama", "models")
+    if os.path.exists(models):
+        print(models)
+        return
+    blobs = os.path.join(models, "blobs")
+    man = os.path.join(models, "manifests", "registry.ollama.ai", "library", "demo")
+    os.makedirs(blobs)
+    os.makedirs(man)
+    digests = {"model": "a" * 64, "config": "b" * 64, "orphan": "c" * 64}
+    sizes = {"model": 300_000, "config": 2_000, "orphan": 50_000}
+    for k, h in digests.items():
+        with open(os.path.join(blobs, f"sha256-{h}"), "xb") as f:
+            f.write(b"\0" * sizes[k])
+    manifest = {
+        "schemaVersion": 2,
+        "config": {"mediaType": "application/vnd.docker.container.image.v1+json",
+                   "digest": f"sha256:{digests['config']}", "size": sizes["config"]},
+        "layers": [{"mediaType": "application/vnd.ollama.image.model",
+                    "digest": f"sha256:{digests['model']}", "size": sizes["model"]}],
+    }
+    with open(os.path.join(man, "latest"), "x") as f:
+        json.dump(manifest, f)
+    log(p, f"ollama-fixture {models}")
+    print(models)
+
+
+def cmd_cli(p, args):
+    if len(args) < 2 or args[1] != "--":
+        die("usage: st-verify cli RUN NAME -- ARGS...")
+    name, argv = args[0], args[2:]
+    bin_path = binary()
+    if not os.access(bin_path, os.X_OK):
+        die(f"missing binary {bin_path}: cargo build --locked")
+    os.makedirs(p["evidence"], exist_ok=True)
+    r = subprocess.run([bin_path, *argv], capture_output=True)
+    stem = os.path.join(p["evidence"], name)
+    with open(stem + ".cmd", "w") as f:
+        f.write(" ".join([bin_path, *argv]) + "\n")
+    with open(stem + ".stdout", "wb") as f:
+        f.write(r.stdout)
+    with open(stem + ".stderr", "wb") as f:
+        f.write(r.stderr)
+    with open(stem + ".exit", "w") as f:
+        f.write(f"{r.returncode}\n")
+    log(p, f"cli {name}: {' '.join(argv)} -> exit {r.returncode}")
+    sys.stdout.write(r.stdout.decode(errors="replace"))
+    sys.stderr.write(r.stderr.decode(errors="replace"))
+    print(f"[exit {r.returncode}] evidence: {stem}.*", file=sys.stderr)
+    sys.exit(r.returncode)
+
+
+def cmd_up(p, args):
+    scan = None
+    if args[:1] == ["--scan"] and len(args) == 2:
+        scan = os.path.abspath(args[1])
+    elif args:
+        die("usage: st-verify up RUN [--scan PATH]")
+    if os.path.exists(p["state"]):
+        st = json.load(open(p["state"]))
+        if alive(st["app_pid"]) or alive(st["xvfb_pid"]):
+            die(f"run already has an instance (pids {st['app_pid']}, {st['xvfb_pid']}): `down` it or pick a new RUN")
+    bin_path = binary()
+    if not os.access(bin_path, os.X_OK):
+        die(f"missing binary {bin_path}: cargo build --locked")
+    if shutil.which("Xvfb") is None:
+        die("Xvfb not installed")
+    home = os.path.join(p["scratch"], "home")
+    os.makedirs(home, exist_ok=True)
+    os.makedirs(p["evidence"], exist_ok=True)
+    rfd, wfd = os.pipe()
+    xvfb = subprocess.Popen(
+        ["Xvfb", "-displayfd", str(wfd), "-nolisten", "tcp", "-screen", "0", f"{W}x{H}x24", "+extension", "GLX"],
+        pass_fds=(wfd,), stderr=open(os.path.join(p["scratch"], "xvfb.log"), "w"), start_new_session=True)
+    os.close(wfd)
+    with os.fdopen(rfd) as ready:
+        num = ready.readline().strip()
+    if not num.isdecimal():
+        xvfb.kill()
+        die("Xvfb failed to allocate a display")
+    disp = f":{num}"
+    env = dict(os.environ, DISPLAY=disp, HOME=home, LIBGL_ALWAYS_SOFTWARE="1")
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("SPACETREE_AUTOSCAN", None)
+    if scan:
+        env["SPACETREE_AUTOSCAN"] = scan
+    app = subprocess.Popen([bin_path], env=env, stdout=open(os.path.join(p["evidence"], "app.stdout"), "w"),
+                           stderr=open(os.path.join(p["evidence"], "app.stderr"), "w"), start_new_session=True)
+    state = {"display": disp, "xvfb_pid": xvfb.pid, "app_pid": app.pid, "bin": bin_path, "rev": git_rev(),
+             "scan": scan, "home": home, "origin": [0, 0]}
+    with open(p["state"], "w") as f:
+        json.dump(state, f)
+    d = xdisplay(state)
+    deadline = time.time() + 30
+    w = None
+    while time.time() < deadline and w is None:
+        if app.poll() is not None:
+            die(f"app exited with {app.returncode}; see {p['evidence']}/app.stderr")
+        w = find_window(d)
+        time.sleep(0.3)
+    if w is None:
+        die("no SpaceTree window after 30 s; run `st-verify down` and read app.stderr")
+    state["origin"] = list(window_origin(d, w))
+    with open(p["state"], "w") as f:
+        json.dump(state, f)
+    if not settle(d, timeout=60):
+        die("window never settled within 60 s (still scanning or animating); take a shot to see why")
+    log(p, f"up display={disp} app_pid={app.pid} rev={state['rev']} scan={scan}")
+    print(f"ready: display {disp}, app pid {app.pid}, rev {state['rev']}, scan {scan or '(none)'}")
+
+
+def cmd_doctor(p, _args):
+    st = load_state(p)
+    ok = True
+
+    def check(cond, good, bad):
+        nonlocal ok
+        print(("ok    " if cond else "FAIL  ") + (good if cond else bad))
+        ok = ok and cond
+
+    xv = alive(st["xvfb_pid"])
+    check(xv, f"Xvfb pid {st['xvfb_pid']} serves {st['display']}", f"Xvfb pid {st['xvfb_pid']} is gone")
+    if xv:
+        cmdline = open(f"/proc/{st['xvfb_pid']}/cmdline", "rb").read().split(b"\0")
+        check(b"-displayfd" in cmdline, "Xvfb was started by this harness", "pid is not our Xvfb (reused pid?)")
+    ap = alive(st["app_pid"])
+    check(ap, f"app pid {st['app_pid']} alive", f"app pid {st['app_pid']} exited; read evidence/app.stderr")
+    if ap:
+        exe = os.path.realpath(f"/proc/{st['app_pid']}/exe")
+        check(exe == os.path.realpath(st["bin"]), f"app runs {exe}", f"app runs {exe}, expected {st['bin']}")
+    check(st["rev"] == git_rev(), f"checkout still at {st['rev']}", f"checkout moved: launched at {st['rev']}, now {git_rev()}")
+    stale = stale_sources(st["bin"])
+    check(not stale, "binary is newer than every source file", f"binary predates {stale[:5]}: rebuild and relaunch")
+    if xv and ap:
+        d = xdisplay(st)
+        w = find_window(d)
+        check(w is not None, f"window '{TITLE}' is mapped", "no mapped SpaceTree window")
+        if w is not None:
+            g = w.get_geometry()
+            check((g.width, g.height) == (W, H), f"window is {W}x{H} (map coordinates assume this)",
+                  f"window is {g.width}x{g.height}; recorded coordinates will miss")
+        check(settle(d, timeout=10), "frame settled (no scan or animation running)", "frame still changing after 10 s")
+    sys.exit(0 if ok else 1)
+
+
+def with_display(p):
+    st = load_state(p)
+    if not (alive(st["app_pid"]) and alive(st["xvfb_pid"])):
+        die("instance is not running; `st-verify doctor` says why")
+    return st, xdisplay(st)
+
+
+def coords(a):
+    try:
+        x, y = int(a[0]), int(a[1])
+    except (IndexError, ValueError):
+        die("X and Y must be integers in window coordinates (0..1199, 0..779)")
+    if not (0 <= x < W and 0 <= y < H):
+        die(f"({x}, {y}) is outside the {W}x{H} window")
+    return x, y
+
+
+def cmd_move(p, args):
+    st, d = with_display(p)
+    x, y = coords(args)
+    pointer(d, st, max(x - 1, 0), y)
+    time.sleep(0.15)
+    pointer(d, st, x, y)
+    time.sleep(0.15)
+    log(p, f"move {x} {y}")
+
+
+def cmd_click(p, args):
+    st, d = with_display(p)
+    x, y = coords(args)
+    flags = args[2:]
+    times, btn = (2, 1) if "--double" in flags else (1, 1)
+    if "--right" in flags:
+        btn = 3
+    pointer(d, st, x, y)
+    time.sleep(0.15)
+    button(d, btn, times)
+    time.sleep(0.4)
+    log(p, f"click {x} {y} {' '.join(flags)}".rstrip())
+
+
+def cmd_type(p, args):
+    if len(args) != 1:
+        die("usage: st-verify type RUN TEXT")
+    _st, d = with_display(p)
+    focus(d)
+    for ch in args[0]:
+        press(d, [], keysym_of(ch))
+    time.sleep(0.2)
+    log(p, f"type {args[0]!r}")
+
+
+def cmd_key(p, args):
+    if not args:
+        die("usage: st-verify key RUN KEY...")
+    _st, d = with_display(p)
+    focus(d)
+    for chord in args:
+        parts = chord.split("+")
+        mods = [keysym_of(MODS.get(m, m)) for m in parts[:-1]]
+        press(d, mods, keysym_of(parts[-1]))
+        time.sleep(0.1)
+    time.sleep(0.3)
+    log(p, f"key {' '.join(args)}")
+
+
+def cmd_shot(p, args):
+    if len(args) != 1:
+        die("usage: st-verify shot RUN NAME")
+    st, d = with_display(p)
+    settled = settle(d, timeout=8)
+    out = os.path.join(p["evidence"], f"{args[0]}.png")
+    subprocess.run(["import", "-display", st["display"], "-window", "root", out], check=True,
+                   env=dict(os.environ, DISPLAY=st["display"]))
+    log(p, f"shot {out}{'' if settled else ' (frame was still changing)'}")
+    print(out)
+
+
+def cmd_down(p, _args):
+    if os.path.exists(p["state"]):
+        st = json.load(open(p["state"]))
+        for key in ("app_pid", "xvfb_pid"):
+            pid = st[key]
+            if not alive(pid):
+                continue
+            try:
+                os.killpg(pid, signal.SIGTERM)  # its own session: only what `up` started
+            except OSError:
+                pass
+            for _ in range(50):
+                if not alive(pid):
+                    break
+                time.sleep(0.1)
+            if alive(pid):
+                os.killpg(pid, signal.SIGKILL)
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+        log(p, "down")
+    shutil.rmtree(p["scratch"], ignore_errors=True)
+    print(f"stopped; evidence kept in {p['evidence']}")
+
+
+COMMANDS = {
+    "fixture": cmd_fixture, "ollama-fixture": cmd_ollama_fixture, "cli": cmd_cli, "up": cmd_up,
+    "doctor": cmd_doctor, "move": cmd_move, "click": cmd_click, "type": cmd_type, "key": cmd_key,
+    "shot": cmd_shot, "down": cmd_down,
+}
+
+
+def main():
+    if len(sys.argv) < 3 or sys.argv[1] not in COMMANDS:
+        die(__doc__, 2)
+    COMMANDS[sys.argv[1]](paths(sys.argv[2]), sys.argv[3:])
+
+
+if __name__ == "__main__":
+    main()
