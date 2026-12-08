@@ -5,7 +5,7 @@ description: Verify a SpaceTree change through the relevant Rust tests, CLI fixt
 
 # SpaceTree verification
 
-Select the checks that reach the changed behavior. Record the revision, platform, fixture, command, and result. Do not promote a passing source test to a native UI or hosted CI claim.
+Select the checks that reach the changed behavior. To run them against the real binary and window (fixtures, Xvfb, input, screenshots, evidence), use the `verify-spacetree` skill and its feature map in `.claude/skills/verify-spacetree/features/`. Record the revision, platform, fixture, command, and result. Do not promote a passing source test to a native UI or hosted CI claim.
 
 1. Prefer linting and running the code over the whole test suite, whatever the change. Run `cargo fmt --check`, build, and run `./scripts/ci-runtime.sh target/debug/spacetree` to exercise `--help` and `--scan` on a temporary synthetic tree, then run the binary on the changed behavior. Run a test by name only when it covers the change; hosted CI runs `cargo test --locked --all-targets`. Add a focused test when the defect needs a new falsifier.
 2. For Rust changes, run the Clippy command from `.github/workflows/lint.yml`. Check edited workflows with `actionlint` when available. Keep the locked dependency graph and CI checks intact.
