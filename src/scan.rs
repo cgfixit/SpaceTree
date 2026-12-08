@@ -362,6 +362,7 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
         twin: None,
         phase: 0,
     };
+    let t_walk = std::time::Instant::now();
     let mut root = if lmeta.file_type().is_dir() {
         walk.dir(path, &lmeta)?.0
     } else if lmeta.file_type().is_symlink() {
@@ -377,6 +378,7 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
     // The boot volume is two volumes: `/` shows the Data volume only through
     // firmlinks (/Users, /Applications, ...). What the Data volume holds
     // outside them is used space too, reachable under its own mount point.
+    diag::dump("walk0", t_walk.elapsed().as_millis());
     let boot_root = real_root.as_deref().unwrap_or(path) == Path::new("/");
     // Both walks share one claim book. Settle only after the Data-only walk
     // has recorded its candidates, so phase 0 keeps bytes that a path sort
@@ -390,9 +392,11 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
             phase: 1,
             ..walk
         };
-        data_root = data.twin_root();
+        data_root = diag::time("walk1", || data.twin_root());
     }
-    shared.settle(&mut root, data_root.as_mut(), volume_total, &clones);
+    diag::time("settle", || {
+        shared.settle(&mut root, data_root.as_mut(), volume_total, &clones)
+    });
     if let Some(extra) = data_root.and_then(|node| present_data_only(node, volume_total)) {
         adopt(&mut root, extra, volume_total);
     }
@@ -1410,6 +1414,15 @@ fn list_bulk(dir: &fs::File, errors: &AtomicU64) -> io::Result<Vec<BulkEnt>> {
 /// `F_LOG2PHYS_EXT`. Holes are skipped. `None` when the file cannot be read.
 #[cfg(target_os = "macos")]
 fn physical_extents(path: &Path) -> Option<Vec<(u64, u64)>> {
+    let t = std::time::Instant::now();
+    diag::add(&diag::EXT_CALLS, 1);
+    let out = physical_extents_inner(path);
+    diag::since(&diag::EXT_US, t);
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn physical_extents_inner(path: &Path) -> Option<Vec<(u64, u64)>> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     let fd = unsafe {
         // SAFETY: `c` is a NUL-terminated path.
@@ -1508,6 +1521,13 @@ struct SharedBook {
 /// added bytes to them.
 type ExtBook = HashMap<Vec<u32>, (BTreeMap<String, ExtSum>, bool)>;
 
+struct Since<'a>(&'a AtomicU64, std::time::Instant);
+impl Drop for Since<'_> {
+    fn drop(&mut self) {
+        diag::since(self.0, self.1);
+    }
+}
+
 /// Where a leaf sits, and the books that account for it.
 struct LeafPlace<'a> {
     volume_total: u64,
@@ -1525,6 +1545,8 @@ impl SharedBook {
         if leaves.is_empty() {
             return;
         }
+        let t = std::time::Instant::now();
+        let _g = Since(&diag::RECORD_US, t);
         self.leaves
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1532,6 +1554,8 @@ impl SharedBook {
     }
 
     fn store_ext(&self, phase: u8, at: Vec<u32>, totals: BTreeMap<String, ExtSum>) {
+        diag::add(&diag::STORE_EXT_CALLS, 1);
+        let _g = Since(&diag::STORE_EXT_US, std::time::Instant::now());
         self.exts.lock().unwrap_or_else(|e| e.into_inner())[usize::from(phase.min(1))]
             .insert(at, (totals, false));
     }
@@ -1554,6 +1578,7 @@ impl SharedBook {
         if leaves.is_empty() {
             return;
         }
+        let t_sort = std::time::Instant::now();
         // Keys are unique: no two leaves of one phase share a path.
         leaves.par_sort_unstable_by(|a, b| {
             a.phase
@@ -1566,10 +1591,16 @@ impl SharedBook {
                 })
                 .then_with(|| a.at.cmp(&b.at))
         });
+        diag::add(&diag::SORT_MS, t_sort.elapsed().as_millis() as u64);
         let [mut main_exts, mut data_exts] = {
             let mut guard = self.exts.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
+        diag::add(
+            &diag::EXT_BOOK_ENTRIES,
+            (main_exts.len() + data_exts.len()) as u64,
+        );
+        let t_credit = std::time::Instant::now();
         let split = leaves
             .iter()
             .position(|leaf| leaf.phase > 0)
@@ -1583,7 +1614,10 @@ impl SharedBook {
                 &mut main_exts,
             );
         }
+        diag::add(&diag::CREDIT_MS, t_credit.elapsed().as_millis() as u64);
+        let t_recolor = std::time::Instant::now();
         recolor(main, &main_exts);
+        diag::add(&diag::RECOLOR_MS, t_recolor.elapsed().as_millis() as u64);
         if let Some(data) = data {
             for leaf in &leaves[split..] {
                 if leaf.phase != 1 {
@@ -1735,7 +1769,21 @@ fn leaf_from_bulk(
         (0, 0, None)
     };
     let mut deferred = None;
-    if !symlink && shared_candidate(ent.nlink, size, ent.private_size, clone_id) {
+    diag::add(&diag::FILES, 1);
+    if !symlink {
+        if ent.nlink > 1 {
+            diag::add(&diag::CAND_NLINK, 1);
+        } else if ent.private_size.is_some_and(|private| private < size) {
+            diag::add(&diag::CAND_PRIVATE, 1);
+        } else if ent.private_size.is_none() && clone_id.is_some() {
+            diag::add(&diag::CAND_NOPRIV_CLONE, 1);
+        }
+    }
+    let t_cand = std::time::Instant::now();
+    if !symlink
+        && !diag::no_defer()
+        && shared_candidate(ent.nlink, size, ent.private_size, clone_id)
+    {
         let extents = if ent.private_size.is_some_and(|private| private < size) {
             physical_extents(&path)
         } else {
@@ -1757,6 +1805,7 @@ fn leaf_from_bulk(
             ext: ext_key(&name),
         });
         size = 0;
+        diag::since(&diag::CAND_US, t_cand);
     } else if !symlink {
         // Not shared. A repeated clone id on a fully private file still counts
         // once; hard links and partial clones were deferred above.
@@ -1922,6 +1971,7 @@ impl Walk<'_> {
         let mut subdirs = Vec::new();
         let mut deferred = false;
         let mut shared_leaves = Vec::new();
+        diag::add(&diag::DIRS, 1);
         let entries = match open_dir(path, dev, ino).and_then(|dir| list_bulk(&dir, self.errors)) {
             Ok(entries) => entries,
             Err(err) if path == self.scan_root => return Err(err),
@@ -2544,5 +2594,49 @@ mod whole_volume_tests {
         } else {
             assert_eq!(by_access(DiskAccess::Denied), Refusal::Permissions);
         }
+    }
+}
+
+/// TEMPORARY scan diagnostics (SPACETREE_SCAN_STATS=1). Not for merge.
+pub(crate) mod diag {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    macro_rules! counters { ($($n:ident),*) => { $(pub static $n: AtomicU64 = AtomicU64::new(0);)* pub fn dump(label: &str, ms: u128) { if !on() { return; } let mut line = format!("STATS {label} ms={ms}"); $( line.push_str(&format!(" {}={}", stringify!($n).to_lowercase(), $n.load(Relaxed))); )* eprintln!("{line}"); } } }
+    counters!(
+        FILES,
+        DIRS,
+        CAND_NLINK,
+        CAND_PRIVATE,
+        CAND_NOPRIV_CLONE,
+        CAND_US,
+        EXT_CALLS,
+        EXT_US,
+        RECORD_US,
+        STORE_EXT_CALLS,
+        STORE_EXT_US,
+        SORT_MS,
+        CREDIT_MS,
+        RECOLOR_MS,
+        EXT_BOOK_ENTRIES
+    );
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SPACETREE_SCAN_STATS").is_some())
+    }
+    pub fn no_defer() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SPACETREE_NO_DEFER").is_some())
+    }
+    pub fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Relaxed);
+    }
+    pub fn since(c: &AtomicU64, t: std::time::Instant) {
+        c.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+    }
+    pub fn time<T>(label: &str, f: impl FnOnce() -> T) -> T {
+        let t = std::time::Instant::now();
+        let out = f();
+        dump(label, t.elapsed().as_millis());
+        out
     }
 }
