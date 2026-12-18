@@ -225,6 +225,51 @@ def test_publish_replaces_only_capture_names():
         assert leftovers(out) == []
 
 
+def test_publish_keeps_a_name_created_after_its_check():
+    """A writer that creates a capture name after publish checked it wins."""
+    module = load_capture()
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "out")
+        stage = os.path.join(tmp, "stage")
+        os.makedirs(out)
+        os.makedirs(stage)
+        for name in module.OUTPUT_NAMES:
+            with open(os.path.join(stage, name), "wb") as handle:
+                handle.write(b"NEW-" + name.encode())
+        dests = {os.path.join(out, name) for name in module.OUTPUT_NAMES}
+        raced = set()
+        real = {"link": os.link, "replace": os.replace}
+
+        def compete(dest):
+            # Another writer creates the name after publish last checked it.
+            if dest in dests and dest not in raced and not os.path.lexists(dest):
+                raced.add(dest)
+                with open(dest, "wb") as handle:
+                    handle.write(b"COMPETITOR")
+
+        def racing(kind):
+            def call(src, dst, *args, **kwargs):
+                compete(os.fspath(dst))
+                return real[kind](src, dst, *args, **kwargs)
+
+            return call
+
+        os.link, os.replace = racing("link"), racing("replace")
+        try:
+            module.publish(stage, out, replace=False)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("publish overwrote a name created after its check")
+        finally:
+            os.link, os.replace = real["link"], real["replace"]
+        assert raced, "the competitor never ran"
+        for dest in raced:
+            with open(dest, "rb") as handle:
+                assert handle.read() == b"COMPETITOR", dest
+        assert leftovers(out) == []
+
+
 def test_directory_output_name_is_refused():
     module = load_capture()
     with tempfile.TemporaryDirectory() as tmp:
@@ -367,6 +412,7 @@ def main(argv):
         test_replace_flag_is_explicit,
         test_cli_refuses_occupied_names_without_writing,
         test_publish_replaces_only_capture_names,
+        test_publish_keeps_a_name_created_after_its_check,
         test_directory_output_name_is_refused,
         test_failed_and_successful_runs_use_a_private_display,
         test_fresh_directory_publishes_every_capture,

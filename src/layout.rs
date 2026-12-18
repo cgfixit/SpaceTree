@@ -161,7 +161,11 @@ pub fn treemap_focus<'a>(root: &'a Node, selected: Option<&Path>) -> &'a Node {
     }
 }
 
-fn find_with_parent<'a>(root: &'a Node, path: &Path) -> Option<(&'a Node, Option<&'a Node>)> {
+/// The node at `path` and its parent in the scan tree (`None` for the root).
+pub(crate) fn find_with_parent<'a>(
+    root: &'a Node,
+    path: &Path,
+) -> Option<(&'a Node, Option<&'a Node>)> {
     fn rec<'a>(
         node: &'a Node,
         parent: Option<&'a Node>,
