@@ -56,9 +56,11 @@ def capture_conflicts(out):
 def publish(stage, out, replace):
     """Install finished captures. Occupied names are replaced only when asked.
 
-    Each shot is linked into a sibling temporary name first, then moved onto
-    the destination. A failure removes those temporary names and leaves every
-    destination that was not yet moved as it was.
+    Each shot is linked into a sibling temporary name first, then installed.
+    Without `replace` the install is a hard link, which fails if the name
+    exists, so a file another writer created after the check keeps its bytes.
+    A failure removes the temporary names and leaves every destination that
+    was not yet installed as it was.
     """
     incoming = []
     try:
@@ -75,9 +77,11 @@ def publish(stage, out, replace):
             os.link(src, tmp)
             incoming.append((tmp, dest))
         for tmp, dest in incoming:
-            if os.path.lexists(dest) and not replace:
-                raise FileExistsError(dest)
-            os.replace(tmp, dest)
+            if replace:
+                os.replace(tmp, dest)
+            else:
+                os.link(tmp, dest)
+                os.unlink(tmp)
     except Exception:
         for tmp, _dest in incoming:
             if os.path.lexists(tmp):
