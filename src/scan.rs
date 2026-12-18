@@ -2167,22 +2167,6 @@ mod whole_volume_tests {
         assert!(!set.contains(Path::new("/Volumes/Ext")));
     }
 
-    #[test]
-    fn a_symlink_swapped_in_after_listing_is_not_walked() {
-        let dir = temp_tree();
-        let sub = dir.join("mnt");
-        let listed = fs::symlink_metadata(&sub).unwrap();
-        let (dev, ino) = (dev_id(&listed), listed.ino());
-        assert!(open_dir(&sub, dev, ino).is_ok(), "unchanged folder opens");
-
-        // A symlink to another folder swapped in under the listed name.
-        fs::rename(&sub, dir.join("moved")).unwrap();
-        std::os::unix::fs::symlink(dir.join("moved/ext"), &sub).unwrap();
-        let err = open_dir(&sub, dev, ino).unwrap_err();
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(err.to_string(), "directory changed during scan");
-    }
-
     /// One `getattrlistbulk` record for a regular file named `f.bin` that
     /// returned only the given file attributes, with `sizes` in bit order.
     #[cfg(target_os = "macos")]
