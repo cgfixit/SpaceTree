@@ -2168,6 +2168,115 @@ mod whole_volume_tests {
     }
 
     #[test]
+    fn a_symlink_swapped_in_after_listing_is_not_walked() {
+        let dir = temp_tree();
+        let sub = dir.join("mnt");
+        let listed = fs::symlink_metadata(&sub).unwrap();
+        let (dev, ino) = (dev_id(&listed), listed.ino());
+        assert!(open_dir(&sub, dev, ino).is_ok(), "unchanged folder opens");
+
+        // A symlink to another folder swapped in under the listed name.
+        fs::rename(&sub, dir.join("moved")).unwrap();
+        std::os::unix::fs::symlink(dir.join("moved/ext"), &sub).unwrap();
+        let err = open_dir(&sub, dev, ino).unwrap_err();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(err.to_string(), "directory changed during scan");
+    }
+
+    /// One `getattrlistbulk` record for a regular file named `f.bin` that
+    /// returned only the given file attributes, with `sizes` in bit order.
+    #[cfg(target_os = "macos")]
+    fn bulk_record(file_attrs: u32, sizes: &[i64]) -> Vec<u8> {
+        let name = b"f.bin\0";
+        let common = ATTR_CMN_RETURNED_ATTRS
+            | ATTR_CMN_NAME
+            | ATTR_CMN_DEVID
+            | ATTR_CMN_OBJTYPE
+            | ATTR_CMN_FILEID;
+        let mut body = Vec::new();
+        for group in [common, 0, 0, file_attrs, 0u32] {
+            body.extend(group.to_ne_bytes());
+        }
+        // The name reference sits at record offset 24; the name follows the
+        // fixed fields: reference, dev, type, file id, then the sizes.
+        let rel = 24 + 8 * sizes.len();
+        body.extend((rel as i32).to_ne_bytes());
+        body.extend((name.len() as u32).to_ne_bytes());
+        body.extend(7u32.to_ne_bytes());
+        body.extend(1u32.to_ne_bytes()); // VREG
+        body.extend(42u64.to_ne_bytes());
+        for size in sizes {
+            body.extend(size.to_ne_bytes());
+        }
+        body.extend(name);
+        let mut rec = ((body.len() + 4) as u32).to_ne_bytes().to_vec();
+        rec.extend(body);
+        rec
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_bulk_record_missing_one_size_falls_back_to_metadata() {
+        let both = bulk_record(ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH, &[8192, 5000]);
+        let (_, ent) = parse_bulk_entry(&both, 0).unwrap();
+        assert!(ent.has_sizes);
+        assert_eq!((ent.alloc_size, ent.data_length), (8192, 5000));
+        assert_eq!(ent.name, "f.bin");
+        assert_eq!((ent.dev, ent.ino), (7, 42));
+
+        for (attr, size) in [(ATTR_FILE_ALLOCSIZE, 8192), (ATTR_FILE_DATALENGTH, 5000)] {
+            let rec = bulk_record(attr, &[size]);
+            let (next, ent) = parse_bulk_entry(&rec, 0).unwrap();
+            assert_eq!(next, rec.len());
+            assert!(!ent.has_sizes, "one size alone must not be trusted");
+            assert_eq!(ent.name, "f.bin");
+        }
+    }
+
+    #[test]
+    fn a_real_hidden_space_folder_never_resolves_to_the_synthetic_row() {
+        use crate::layout::find_with_parent;
+        use crate::sort::{sort_tree, SortColumn};
+
+        let dir = temp_tree();
+        fs::create_dir(dir.join(HIDDEN_NAME)).unwrap();
+        fs::write(dir.join(HIDDEN_NAME).join("inside.bin"), vec![7u8; 4096]).unwrap();
+        let mut result = scan_inner(&dir, VolumeSpace::default(), &HashSet::new()).unwrap();
+        let used = result.root.size + (1 << 20);
+        add_hidden_space(&mut result, used, 0);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let real = dir.join(HIDDEN_NAME);
+        let named: Vec<_> = result
+            .root
+            .children
+            .iter()
+            .filter(|c| c.name == HIDDEN_NAME)
+            .map(|c| c.path.clone())
+            .collect();
+        assert_eq!(named.len(), 2, "the real folder and the synthetic row");
+        let synthetic = named.into_iter().find(|p| p != &real).unwrap();
+        for column in [
+            SortColumn::Name,
+            SortColumn::Size,
+            SortColumn::Logical,
+            SortColumn::Files,
+        ] {
+            for descending in [false, true] {
+                sort_tree(&mut result.root, column, descending);
+                let (folder, parent) = find_with_parent(&result.root, &real).unwrap();
+                assert!(folder.is_dir && folder.color_ext != HIDDEN_KEY);
+                assert_eq!(folder.children.len(), 1);
+                assert_eq!(parent.unwrap().path, dir);
+                let (row, _) = find_with_parent(&result.root, &synthetic).unwrap();
+                assert!(!row.is_dir);
+                assert_eq!(row.color_ext, HIDDEN_KEY);
+                assert_eq!(row.size, 1 << 20);
+            }
+        }
+    }
+
+    #[test]
     fn whole_volume_walk_skips_other_mounts_and_shows_hidden_space() {
         let dir = temp_tree();
         let skip: HashSet<PathBuf> = [dir.join("mnt/ext")].into_iter().collect();

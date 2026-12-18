@@ -766,3 +766,40 @@ fn report_dir_size(report: &str, name: &str) -> u64 {
         })
         .unwrap_or_else(|| panic!("missing dir {name} in {report}"))
 }
+
+/// A folder and a file whose names are not UTF-8 are scanned under their own
+/// bytes, so selection and Finder actions reach the real path. APFS refuses
+/// such names, so this only runs where the file system accepts them.
+#[test]
+fn non_utf8_names_keep_their_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "spacetree-nonutf8-{}-{}",
+        std::process::id(),
+        FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&base).unwrap();
+    let dir = base.join(OsStr::from_bytes(b"caf\xe9"));
+    if let Err(err) = fs::create_dir(&dir) {
+        fs::remove_dir_all(&base).unwrap();
+        eprintln!("skipped: this file system refuses non-UTF-8 names ({err})");
+        return;
+    }
+    let file = dir.join(OsStr::from_bytes(b"n\xffme.bin"));
+    write_bytes(&file, 9000);
+    let expected = allocated(&file);
+
+    let result = scan(&dir);
+    fs::remove_dir_all(&base).unwrap();
+    let result = result.unwrap();
+    assert_eq!(result.error_count, 0);
+    assert_eq!(result.root.path, dir);
+    assert_eq!(result.root.size, expected);
+    let [leaf] = result.root.children.as_slice() else {
+        panic!("expected one child, got {:?}", names(&result.root));
+    };
+    assert_eq!(leaf.path, file);
+    assert_eq!(leaf.size, expected);
+}
