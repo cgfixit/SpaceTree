@@ -13,6 +13,7 @@ use eframe::egui::{
 use egui_extras::{Column, TableBuilder};
 
 use crate::finder::reveal_in_finder;
+use crate::layout::find_with_parent;
 use crate::scan::{scan_with_volume, volume_space, VolumeSpace};
 use crate::{
     ext_color, ext_description, ext_label, format_bytes, format_scan_share, layout_node, legend_of,
@@ -1408,8 +1409,10 @@ impl SpaceTreeApp {
         let Some(path) = self.zoom.clone() else {
             return;
         };
-        let parent = find_with_parent_path(&result.root, &path);
-        self.zoom = parent.filter(|p| p != &result.root.path);
+        let parent = find_with_parent(&result.root, &path).and_then(|(_, parent)| parent);
+        self.zoom = parent
+            .map(|node| node.path.clone())
+            .filter(|p| p != &result.root.path);
         self.map_cache = None;
     }
 }
@@ -1820,35 +1823,8 @@ fn breadcrumbs(root: &Node, focus: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-fn find_with_parent_path(root: &Node, path: &Path) -> Option<PathBuf> {
-    fn walk<'a>(node: &'a Node, parent: Option<&'a Node>, path: &Path) -> Option<&'a Node> {
-        if node.path == path {
-            return parent;
-        }
-        if node.is_dir && path.starts_with(&node.path) {
-            for child in &node.children {
-                if let Some(hit) = walk(child, Some(node), path) {
-                    return Some(hit);
-                }
-            }
-        }
-        None
-    }
-    walk(root, None, path).map(|node| node.path.clone())
-}
-
 fn find_node<'a>(root: &'a Node, path: &Path) -> Option<&'a Node> {
-    if root.path == path {
-        return Some(root);
-    }
-    if root.is_dir && path.starts_with(&root.path) {
-        for child in &root.children {
-            if let Some(hit) = find_node(child, path) {
-                return Some(hit);
-            }
-        }
-    }
-    None
+    find_with_parent(root, path).map(|(node, _)| node)
 }
 
 fn expand_to(root: &Node, path: &Path, expanded: &mut HashSet<PathBuf>) {

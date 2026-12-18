@@ -347,16 +347,16 @@ fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::
         phase: 0,
     };
     let mut root = if lmeta.file_type().is_dir() {
-        walk.dir(path, &lmeta)?.0
+        walk.dir(path, &lmeta)?
     } else if lmeta.file_type().is_symlink() {
         let followed = fs::metadata(path)?;
         if followed.is_dir() {
-            walk.dir(path, &followed)?.0
+            walk.dir(path, &followed)?
         } else {
-            leaf(path, &lmeta, volume_total, &clones)
+            leaf(path, &lmeta, volume_total)
         }
     } else {
-        leaf(path, &lmeta, volume_total, &clones)
+        leaf(path, &lmeta, volume_total)
     };
     // The boot volume is two volumes: `/` shows the Data volume only through
     // firmlinks (/Users, /Applications, ...). What the Data volume holds
@@ -661,34 +661,18 @@ fn own_used(s: &libc::statfs) -> u64 {
 
 #[cfg(target_os = "macos")]
 fn vol_space_used(mount: &Path) -> Option<u64> {
-    const ATTR_VOL_SPACEUSED: u32 = 0x0080_0000;
-    const ATTR_VOL_INFO: u32 = 0x8000_0000;
     let c = CString::new(mount.as_os_str().as_bytes()).ok()?;
-    let mut alist = AttrList {
-        bitmapcount: 5,
-        reserved: 0,
-        commonattr: 0,
-        volattr: ATTR_VOL_INFO | ATTR_VOL_SPACEUSED,
-        dirattr: 0,
-        fileattr: 0,
-        forkattr: 0,
-    };
+    let mut alist = attr_list(libc::attribute_set_t {
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_SPACEUSED,
+        ..NO_ATTRS
+    });
     // u_int32_t length, then the off_t value.
     let mut buf = [0u8; 16];
-    extern "C" {
-        fn getattrlist(
-            path: *const libc::c_char,
-            attr_list: *mut libc::c_void,
-            attr_buf: *mut libc::c_void,
-            attr_buf_size: libc::size_t,
-            options: libc::c_ulong,
-        ) -> libc::c_int;
-    }
     // SAFETY: `c` is NUL-terminated; `alist`/`buf` are valid out-params.
     let rc = unsafe {
-        getattrlist(
+        libc::getattrlist(
             c.as_ptr(),
-            (&mut alist as *mut AttrList).cast(),
+            (&mut alist as *mut libc::attrlist).cast(),
             buf.as_mut_ptr().cast(),
             buf.len(),
             0,
@@ -873,15 +857,10 @@ fn allocated_bytes(meta: &Metadata) -> u64 {
     }
 }
 
-fn leaf(path: &Path, meta: &Metadata, volume_total: u64, clones: &CloneBook) -> Node {
-    let mut size = allocated_bytes(meta);
-    if !meta.file_type().is_symlink() {
-        if let Some(id) = apfs_clone_id(path) {
-            if !clones.first_of_id(dev_id(meta), id) {
-                size = 0;
-            }
-        }
-    }
+/// A scan whose root is a file. Its claim book is still empty, so the file
+/// keeps its whole allocation.
+fn leaf(path: &Path, meta: &Metadata, volume_total: u64) -> Node {
+    let size = allocated_bytes(meta);
     let name = node_name(path);
     let color_ext = ext_key(&name);
     Node {
@@ -915,45 +894,19 @@ fn apfs_clone_id(path: &Path) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         let c = CString::new(path.as_os_str().as_bytes()).ok()?;
-        #[repr(C)]
-        struct AttrList {
-            bitmapcount: u16,
-            reserved: u16,
-            commonattr: u32,
-            volattr: u32,
-            dirattr: u32,
-            fileattr: u32,
-            forkattr: u32,
-        }
-        let mut alist = AttrList {
-            bitmapcount: 5,
-            reserved: 0,
-            commonattr: 0,
-            volattr: 0,
-            dirattr: 0,
-            fileattr: 0,
-            forkattr: 0x0000_0100, // ATTR_CMNEXT_CLONEID
-        };
+        let mut alist = attr_list(libc::attribute_set_t {
+            forkattr: ATTR_CMNEXT_CLONEID,
+            ..NO_ATTRS
+        });
         let mut buf = [0u8; 32];
-        const FSOPT_NOFOLLOW: libc::c_ulong = 0x1;
-        const FSOPT_ATTR_CMN_EXTENDED: libc::c_ulong = 0x20;
-        extern "C" {
-            fn getattrlist(
-                path: *const libc::c_char,
-                attr_list: *mut libc::c_void,
-                attr_buf: *mut libc::c_void,
-                attr_buf_size: libc::size_t,
-                options: libc::c_ulong,
-            ) -> libc::c_int;
-        }
         let rc = unsafe {
             // SAFETY: `c` is NUL-terminated; `alist`/`buf` are valid out-params.
-            getattrlist(
+            libc::getattrlist(
                 c.as_ptr(),
-                (&mut alist as *mut AttrList).cast(),
+                (&mut alist as *mut libc::attrlist).cast(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
-                FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
+                libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED,
             )
         };
         if rc != 0 {
@@ -973,53 +926,39 @@ fn apfs_clone_id(path: &Path) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-const ATTR_CMN_NAME: u32 = 0x0000_0001;
-#[cfg(target_os = "macos")]
-const ATTR_CMN_DEVID: u32 = 0x0000_0002;
-#[cfg(target_os = "macos")]
-const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
-#[cfg(target_os = "macos")]
-const ATTR_CMN_CRTIME: u32 = 0x0000_0200;
-#[cfg(target_os = "macos")]
-const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
-#[cfg(target_os = "macos")]
-const ATTR_CMN_FILEID: u32 = 0x0200_0000;
-#[cfg(target_os = "macos")]
-const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
-#[cfg(target_os = "macos")]
-const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
-#[cfg(target_os = "macos")]
-const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
-#[cfg(target_os = "macos")]
-const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
-#[cfg(target_os = "macos")]
-const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
-#[cfg(target_os = "macos")]
-const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
-/// `ATTR_CMNEXT_EXT_FLAGS`: `u_int64_t` of `EF_*` flags.
-#[cfg(target_os = "macos")]
-const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
+use libc::{
+    ATTR_CMNEXT_CLONEID, ATTR_CMNEXT_EXT_FLAGS, ATTR_CMNEXT_PRIVATESIZE, ATTR_CMN_CRTIME,
+    ATTR_CMN_DEVID, ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE,
+    ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_ALLOCSIZE, ATTR_FILE_DATALENGTH, ATTR_FILE_LINKCOUNT,
+};
 /// `EF_MAY_SHARE_BLOCKS`: APFS set this file's was-cloned flag, so some of its
-/// blocks may belong to another file too.
+/// blocks may belong to another file too. `libc` does not bind the `EF_*` flags.
 #[cfg(target_os = "macos")]
 const EF_MAY_SHARE_BLOCKS: u64 = 0x0000_0001;
-#[cfg(target_os = "macos")]
-const FSOPT_NOFOLLOW: u64 = 0x1;
-#[cfg(target_os = "macos")]
-const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x20;
 const VDIR: u32 = 2;
 const VLNK: u32 = 5;
 
 #[cfg(target_os = "macos")]
-#[repr(C)]
-struct AttrList {
-    bitmapcount: u16,
-    reserved: u16,
-    commonattr: u32,
-    volattr: u32,
-    dirattr: u32,
-    fileattr: u32,
-    forkattr: u32,
+const NO_ATTRS: libc::attribute_set_t = libc::attribute_set_t {
+    commonattr: 0,
+    volattr: 0,
+    dirattr: 0,
+    fileattr: 0,
+    forkattr: 0,
+};
+
+/// The `attrlist` that asks `getattrlist` and `getattrlistbulk` for `set`.
+#[cfg(target_os = "macos")]
+fn attr_list(set: libc::attribute_set_t) -> libc::attrlist {
+    libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: set.commonattr,
+        volattr: set.volattr,
+        dirattr: set.dirattr,
+        fileattr: set.fileattr,
+        forkattr: set.forkattr,
+    }
 }
 
 struct BulkEnt {
@@ -1088,9 +1027,7 @@ fn list_bulk(dir: &fs::File, errors: &AtomicU64) -> io::Result<Vec<BulkEnt>> {
 
 #[cfg(target_os = "macos")]
 fn list_bulk_fd(fd: libc::c_int, errors: &AtomicU64) -> io::Result<Vec<BulkEnt>> {
-    let mut alist = AttrList {
-        bitmapcount: 5,
-        reserved: 0,
+    let mut alist = attr_list(libc::attribute_set_t {
         commonattr: ATTR_CMN_RETURNED_ATTRS
             | ATTR_CMN_NAME
             | ATTR_CMN_DEVID
@@ -1098,31 +1035,21 @@ fn list_bulk_fd(fd: libc::c_int, errors: &AtomicU64) -> io::Result<Vec<BulkEnt>>
             | ATTR_CMN_CRTIME
             | ATTR_CMN_MODTIME
             | ATTR_CMN_FILEID,
-        volattr: 0,
-        dirattr: 0,
         fileattr: ATTR_FILE_DATALENGTH | ATTR_FILE_ALLOCSIZE | ATTR_FILE_LINKCOUNT,
         forkattr: ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS,
-    };
+        ..NO_ATTRS
+    });
     let mut buf = vec![0u8; 256 * 1024];
     let mut out = Vec::new();
     let mut got_batch = false;
-    unsafe extern "C" {
-        fn getattrlistbulk(
-            dirfd: libc::c_int,
-            attr_list: *mut libc::c_void,
-            attr_buf: *mut libc::c_void,
-            attr_buf_size: libc::size_t,
-            options: u64,
-        ) -> libc::c_int;
-    }
     loop {
         let n = unsafe {
-            getattrlistbulk(
+            libc::getattrlistbulk(
                 fd,
-                (&mut alist as *mut AttrList).cast(),
+                (&mut alist as *mut libc::attrlist).cast(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
-                FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
+                u64::from(libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED),
             )
         };
         if n < 0 {
@@ -1862,11 +1789,10 @@ impl Walk<'_> {
     /// not settled yet: index paths have to stay valid until then.
     fn twin_root(&self) -> Option<Node> {
         let (own_root, _) = self.twin?;
-        let (node, _) = fs::metadata(own_root)
+        fs::metadata(own_root)
             .and_then(|meta| self.dir(own_root, &meta))
             .map_err(|err| self.unreadable(own_root, &err))
-            .ok()?;
-        Some(node)
+            .ok()
     }
 
     /// Count a folder that could not be listed, and keep its path and the
@@ -1905,7 +1831,7 @@ impl Walk<'_> {
         }
     }
 
-    fn dir(&self, path: &Path, meta: &Metadata) -> io::Result<(Node, BTreeMap<String, ExtSum>)> {
+    fn dir(&self, path: &Path, meta: &Metadata) -> io::Result<Node> {
         insert_seen(self.seen, dev_id(meta), meta.ino());
         let (node, totals, deferred) = self.dir_known(
             path,
@@ -1916,10 +1842,9 @@ impl Walk<'_> {
             &[],
         )?;
         if deferred {
-            self.shared
-                .store_ext(self.phase, Vec::new(), totals.clone());
+            self.shared.store_ext(self.phase, Vec::new(), totals);
         }
-        Ok((node, totals))
+        Ok(node)
     }
 
     fn dir_known(
@@ -2431,7 +2356,7 @@ mod whole_volume_tests {
         let skip = HashSet::new();
         let access = std::sync::OnceLock::new();
         let main_meta = fs::symlink_metadata(&main).unwrap();
-        let (mut main_node, _) = Walk {
+        let mut main_node = Walk {
             volume_total: 1 << 30,
             scan_root: &main,
             real_root: None,
