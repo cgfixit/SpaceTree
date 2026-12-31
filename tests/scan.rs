@@ -803,3 +803,31 @@ fn non_utf8_names_keep_their_bytes() {
     assert_eq!(leaf.path, file);
     assert_eq!(leaf.size, expected);
 }
+
+/// Waiting workers run other folders on their own stack, so many deep chains
+/// overflow the default 2 MiB. An overflow aborts the whole test binary.
+#[test]
+fn many_deep_folder_chains_do_not_overflow_the_stack() {
+    // Short names keep the path below the 1024 bytes macOS allows.
+    const DEPTH: usize = 450;
+    const CHAINS: usize = 40;
+    let base = std::env::temp_dir().join(format!("st-deep-{}", std::process::id()));
+    let leaves: Vec<PathBuf> = (0..CHAINS)
+        .map(|i| base.join(i.to_string()).join("b/".repeat(DEPTH)))
+        .collect();
+    for leaf in &leaves {
+        fs::create_dir_all(leaf).unwrap();
+        fs::write(leaf.join("f"), "x").unwrap();
+    }
+    let result = scan(&base);
+    // `remove_dir_all` can hold one open folder per level; macOS allows 256.
+    for leaf in &leaves {
+        fs::remove_file(leaf.join("f")).unwrap();
+        for dir in leaf.ancestors().take_while(|dir| *dir != base) {
+            fs::remove_dir(dir).unwrap();
+        }
+    }
+    fs::remove_dir(&base).unwrap();
+    let result = result.unwrap();
+    assert_eq!((result.error_count, result.root.files), (0, CHAINS as u64));
+}

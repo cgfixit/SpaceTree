@@ -14,6 +14,12 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant retired into zbus 6; current eframe 0.31 accessibility and rfd 0.15 Linux portals require zbus 4/5. Latest AccessKit 0.24.1 still requires zbus 5.19. Upstream https://github.com/z-galaxy/zbus/issues/2043; review by 2026-11-15." },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names retired into zbus 6; required by the same existing Linux-only zbus 4/5 dependency paths. Upstream https://github.com/z-galaxy/zbus/issues/2043; review by 2026-11-15." },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive retired into zbus 6; required by the same existing Linux-only zvariant 4/5 dependency paths. Upstream https://github.com/z-galaxy/zbus/issues/2043; review by 2026-11-15." },
+    # zbus 4 and zvariant 4 have no patched release. eframe 0.31 pulls them in for
+    # Linux accessibility only; the macOS app does not contain them. The 5.x copies
+    # must stay patched: zbus >= 5.19.2, zvariant >= 5.15.2. Remove with eframe 0.31.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 4.4 via eframe 0.31 accesskit, Linux only; no patched 4.x." },
+    { id = "RUSTSEC-2026-0740", reason = "same zbus 4.4 path; no patched 4.x." },
+    { id = "RUSTSEC-2026-0741", reason = "zvariant 4.2 on the same path; no patched 4.x." },
     { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.30 is locked by eframe 0.31 accesskit. SpaceTree does not parse XML." },
     { id = "RUSTSEC-2026-0195", reason = "same quick-xml 0.30 pin. No upgrade without leaving eframe 0.31." },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25 has no published upgrade. egui uses it for bundled fonts." },
