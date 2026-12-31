@@ -60,7 +60,7 @@ jobs:
           case "$sha" in
             *[!0-9a-f]*|"" ) echo "bad bundle sha" >&2; exit 1 ;;
           esac
-          if [ "${#sha}" -lt 7 ]; then
+          if [ "${#sha}" -ne 40 ]; then
             echo "bad bundle sha" >&2
             exit 1
           fi
@@ -91,11 +91,14 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --workflow ci.yml \
             --commit "$BUNDLE_SHA" \
+            --branch main \
+            --event push \
             --status success \
-            --json databaseId,event \
-            --jq '[.[] | select(.event == "push")][0].databaseId // empty')"
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty')"
           if [ -z "$ci_run" ]; then
-            echo "no successful ci.yml push run for $BUNDLE_SHA" >&2
+            echo "no successful ci.yml push run on main for $BUNDLE_SHA" >&2
             exit 1
           fi
 
