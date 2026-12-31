@@ -60,7 +60,7 @@ jobs:
           case "$sha" in
             *[!0-9a-f]*|"" ) echo "bad bundle sha" >&2; exit 1 ;;
           esac
-          if [ "${#sha}" -lt 7 ]; then
+          if [ "${#sha}" -ne 40 ]; then
             echo "bad bundle sha" >&2
             exit 1
           fi
@@ -80,6 +80,27 @@ jobs:
             echo "run_url=$url"
             echo "zip=$zip"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Require a successful ci.yml push run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_SHA: ${{ steps.bundle.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ci_run="$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow ci.yml \
+            --commit "$BUNDLE_SHA" \
+            --branch main \
+            --event push \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty')"
+          if [ -z "$ci_run" ]; then
+            echo "no successful ci.yml push run on main for $BUNDLE_SHA" >&2
+            exit 1
+          fi
 
       - name: Checkout the bundled commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
