@@ -136,7 +136,7 @@ pub fn format_refusals(result: &ScanResult) -> String {
     out
 }
 
-fn report_name(name: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn report_name(name: &str) -> std::borrow::Cow<'_, str> {
     if !name.chars().any(|c| c.is_control() || c == '\\') {
         return name.into();
     }
@@ -210,4 +210,17 @@ fn unix_secs(t: Option<SystemTime>) -> i64 {
     t.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report_name;
+
+    #[test]
+    fn report_name_escapes_controls_and_backslashes_only() {
+        assert_eq!(report_name("llama3:latest"), "llama3:latest");
+        assert_eq!(report_name("/Volumes/USB"), "/Volumes/USB");
+        assert_eq!(report_name("odd\nname\\x"), "odd\\nname\\\\x");
+        assert_eq!(report_name("esc\x1b"), "esc\\u{1b}");
+    }
 }

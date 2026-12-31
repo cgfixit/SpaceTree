@@ -244,7 +244,10 @@ pub fn ollama_report(dir: &Path) -> Result<(String, bool), String> {
     let complete = store.unreadable.is_empty();
     let size_of = |blob: &str| sizes.get(blob).copied();
     let short = |blob: &str| blob.chars().take(19).collect::<String>();
-    let mut out = format!("ollama_models_dir={}\n", dir.display());
+    let mut out = format!(
+        "ollama_models_dir={}\n",
+        crate::format::report_name(&dir.to_string_lossy())
+    );
     out.push_str(&format!("models={}\n", store.models.len()));
     out.push_str(&format!(
         "blobs_bytes={}\n\n",
@@ -265,14 +268,14 @@ pub fn ollama_report(dir: &Path) -> Result<(String, bool), String> {
             removable.push((own, model.name.as_str()));
             out.push_str(&format!(
                 "{}  {}  ({} exclusively referenced allocation)\n",
-                model.name,
+                crate::format::report_name(&model.name),
                 format_bytes(total),
                 format_bytes(own)
             ));
         } else {
             out.push_str(&format!(
                 "{}  {}  (inventory incomplete)\n",
-                model.name,
+                crate::format::report_name(&model.name),
                 format_bytes(total)
             ));
         }
@@ -296,7 +299,11 @@ pub fn ollama_report(dir: &Path) -> Result<(String, bool), String> {
             let shared = if others.is_empty() {
                 String::new()
             } else {
-                format!("  shared with {}", others.join(", "))
+                let names: Vec<_> = others
+                    .iter()
+                    .map(|name| crate::format::report_name(name))
+                    .collect();
+                format!("  shared with {}", names.join(", "))
             };
             out.push_str(&format!(
                 "  {:>9}  {:<10} {}…{shared}\n",
@@ -336,7 +343,11 @@ pub fn ollama_report(dir: &Path) -> Result<(String, bool), String> {
             format_bytes(total)
         ));
         for (blob, size) in list.iter() {
-            out.push_str(&format!("  {:>9}  {}\n", format_bytes(**size), blob));
+            out.push_str(&format!(
+                "  {:>9}  {}\n",
+                format_bytes(**size),
+                crate::format::report_name(blob)
+            ));
         }
     }
     if complete && (!orphan.is_empty() || !partial.is_empty()) {
@@ -351,15 +362,19 @@ pub fn ollama_report(dir: &Path) -> Result<(String, bool), String> {
         .map(|m| m.name.as_str())
         .collect();
     if !broken.is_empty() {
+        let names: Vec<_> = broken
+            .iter()
+            .map(|name| crate::format::report_name(name))
+            .collect();
         out.push_str(&format!(
             "\nModels with a missing blob (pull again or remove): {}\n",
-            broken.join(", ")
+            names.join(", ")
         ));
     }
     for file in &store.unreadable {
         out.push_str(&format!(
             "\nIncomplete manifest inventory at: {}\n",
-            file.display()
+            crate::format::report_name(&file.to_string_lossy())
         ));
     }
     removable.sort_by(|a, b| b.cmp(a));
@@ -599,5 +614,55 @@ mod tests {
         for hostile in ["x; rm -rf ~", "$(id):1", "-rf", "a b", ""] {
             assert_eq!(remove_command(hostile), None, "{hostile}");
         }
+    }
+
+    #[test]
+    fn ollama_report_escapes_control_characters_and_keeps_ordinary_names() {
+        let root =
+            std::env::temp_dir().join(format!("spacetree-ollama-escape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("models\nodd\\store");
+        let lib = dir.join("manifests/registry.ollama.ai/library");
+        fs::create_dir_all(lib.join("llama3")).unwrap();
+        fs::create_dir_all(lib.join("odd\nname")).unwrap();
+        fs::create_dir_all(dir.join("blobs")).unwrap();
+        fs::write(lib.join("llama3/latest"), MANIFEST).unwrap();
+        fs::write(
+            lib.join("odd\nname").join("v1"),
+            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:ab12"}]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("blobs/sha256-ab12"), b"x").unwrap();
+        fs::write(dir.join("blobs/sha256-cd34"), b"x").unwrap();
+        fs::write(dir.join("blobs/sha256-c0ffee"), b"x").unwrap();
+        let (report, complete) = ollama_report(&dir).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(complete, "{report}");
+        assert!(
+            report.contains("llama3:latest"),
+            "ordinary model name changed: {report}"
+        );
+        let dir_line = report
+            .lines()
+            .find(|line| line.starts_with("ollama_models_dir="))
+            .expect("dir header");
+        assert!(
+            !dir_line.contains('\n') && dir_line.contains("models\\nodd\\\\store"),
+            "dir path was not escaped: {dir_line:?}"
+        );
+        assert!(
+            report.contains("odd\\nname:v1"),
+            "model name was not escaped: {report}"
+        );
+        assert!(
+            !report.contains("odd\nname:v1"),
+            "newline in model name split the report: {report:?}"
+        );
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with("llama3:latest  ")),
+            "ordinary model row missing: {report}"
+        );
     }
 }
