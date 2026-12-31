@@ -62,7 +62,7 @@ Ollama stores each model layer once as `~/.ollama/models/blobs/sha256-<hash>`, s
 
 ## Command line
 
-Scan reports escape backslashes and control characters in entry names so each entry occupies one line.
+CLI reports (`--scan`, `--volumes`, and `--ollama`) escape backslashes and control characters in untrusted names so each line stays on one line. CLI output exits cleanly on a closed stdout pipe (e.g. `| head`).
 
 ```bash
 cargo run -- --scan /path/to/folder   # text report of a scan (--depth N limits the rows)
