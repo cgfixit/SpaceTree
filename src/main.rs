@@ -1,3 +1,5 @@
+use std::io::Write;
+
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(i) = args.iter().position(|a| a == "--scan") {
@@ -15,7 +17,7 @@ fn main() {
         };
         match spacetree::scan(std::path::Path::new(&path)) {
             Ok(result) => {
-                print!("{}", spacetree::format_scan_to_depth(&result, depth));
+                write_stdout(&spacetree::format_scan_to_depth(&result, depth));
                 if result.error_count > 0 {
                     eprintln!(
                         "scan incomplete: {} read {}; {}",
@@ -43,16 +45,13 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--volumes") {
-        print!(
-            "{}",
-            spacetree::format_volumes(&spacetree::mounted_volumes())
-        );
+        write_stdout(&spacetree::format_volumes(&spacetree::mounted_volumes()));
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--volume") {
         let path = args.get(i + 1).cloned().unwrap_or_else(|| "/".into());
         match spacetree::try_format_volume(std::path::Path::new(&path)) {
-            Ok(text) => print!("{text}"),
+            Ok(text) => write_stdout(&text),
             Err(e) => {
                 eprintln!("volume lookup failed: {e}");
                 std::process::exit(1);
@@ -70,7 +69,7 @@ fn main() {
             .and_then(|dir| spacetree::ollama_report(&dir));
         match report {
             Ok((text, complete)) => {
-                print!("{text}");
+                write_stdout(&text);
                 if !complete {
                     std::process::exit(1);
                 }
@@ -100,6 +99,22 @@ fn main() {
     }
     if let Err(e) = spacetree::app::run() {
         eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+/// Write a CLI report to stdout. A closed reader (`--scan … | head`) is a
+/// quiet success; any other write error is reported on stderr.
+fn write_stdout(text: &str) {
+    let mut stdout = std::io::stdout();
+    if let Err(err) = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("failed writing to stdout: {err}");
         std::process::exit(1);
     }
 }

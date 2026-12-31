@@ -344,11 +344,11 @@ pub fn format_volumes(volumes: &[MountedVolume]) -> String {
         };
         out.push_str(&format!(
             "{kind:<8} {:<16} {:>10} free of {:>10}{}  {}\n",
-            v.fs_label(),
+            crate::format::report_name(v.fs_label()),
             format_bytes(v.free),
             format_bytes(v.total),
             if v.read_only { "  read-only" } else { "" },
-            v.path.display()
+            crate::format::report_name(&v.path.to_string_lossy())
         ));
     }
     out
@@ -450,5 +450,52 @@ tmpfs /run tmpfs rw 0 0
         assert_eq!(unescape_octal("a\\040b"), b"a b");
         assert_eq!(unescape_octal("a\\134b"), b"a\\b");
         assert_eq!(unescape_octal("a\\9b\\04"), b"a\\9b\\04");
+    }
+
+    #[test]
+    fn format_volumes_escapes_control_characters_and_keeps_ordinary_names() {
+        let ordinary = MountedVolume {
+            path: PathBuf::from("/Volumes/USB"),
+            fs_type: "exfat".into(),
+            kind: VolumeKind::Local,
+            read_only: false,
+            total: 1_000,
+            free: 400,
+        };
+        let odd = MountedVolume {
+            path: PathBuf::from("/mnt/odd\nname\\disk"),
+            fs_type: "weird\nfs\x1b".into(),
+            kind: VolumeKind::Network,
+            read_only: true,
+            total: 2_000,
+            free: 500,
+        };
+        let text = format_volumes(&[ordinary, odd]);
+        let ordinary_line = text.lines().next().expect("ordinary volume line");
+        assert!(
+            ordinary_line.contains("/Volumes/USB"),
+            "ordinary path changed: {ordinary_line}"
+        );
+        assert!(
+            ordinary_line.contains("ExFAT"),
+            "ordinary fs label changed: {ordinary_line}"
+        );
+        assert!(
+            !text.contains("/mnt/odd\nname"),
+            "newline in path split the report: {text:?}"
+        );
+        assert!(
+            text.contains("/mnt/odd\\nname\\\\disk"),
+            "path was not escaped: {text:?}"
+        );
+        assert!(
+            text.contains("weird\\nfs\\u{1b}"),
+            "unknown fs label was not escaped: {text:?}"
+        );
+        assert_eq!(
+            text.lines().count(),
+            2,
+            "escaped report gained a row: {text:?}"
+        );
     }
 }
