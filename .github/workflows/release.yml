@@ -81,6 +81,24 @@ jobs:
             echo "zip=$zip"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Require a successful ci.yml push run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_SHA: ${{ steps.bundle.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ci_run="$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow ci.yml \
+            --commit "$BUNDLE_SHA" \
+            --status success \
+            --json databaseId,event \
+            --jq '[.[] | select(.event == "push")][0].databaseId // empty')"
+          if [ -z "$ci_run" ]; then
+            echo "no successful ci.yml push run for $BUNDLE_SHA" >&2
+            exit 1
+          fi
+
       - name: Checkout the bundled commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
