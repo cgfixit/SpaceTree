@@ -315,7 +315,16 @@ pub(crate) fn scan_with_volume(path: &Path, volume: VolumeSpace) -> io::Result<S
     Ok(result)
 }
 
+/// Stack for threads that recurse once per folder level. A waiting rayon worker
+/// runs other folders on the same stack, so the default 2 MiB overflows on
+/// trees about 500 levels deep. Only touched pages use memory.
+pub(crate) const WALK_STACK: usize = 64 << 20;
+
 fn scan_inner(path: &Path, volume: VolumeSpace, skip: &HashSet<PathBuf>) -> io::Result<ScanResult> {
+    // Fails harmlessly when the pool exists already, as on every later scan.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .stack_size(WALK_STACK)
+        .build_global();
     let lmeta = fs::symlink_metadata(path)?;
     let volume_total = volume.total;
     let seen = Mutex::new(HashSet::new());

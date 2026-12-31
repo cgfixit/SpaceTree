@@ -46,6 +46,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --workflow bundle.yml \
             --branch main \
+            --event push \
             --status success \
             --limit 1 \
             --json databaseId,headSha,url)"

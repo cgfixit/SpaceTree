@@ -14,7 +14,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::finder::reveal_in_finder;
 use crate::layout::find_with_parent;
-use crate::scan::{scan_with_volume, volume_space, VolumeSpace};
+use crate::scan::{scan_with_volume, volume_space, VolumeSpace, WALK_STACK};
 use crate::{
     ext_color, ext_description, ext_label, format_bytes, format_scan_share, layout_node, legend_of,
     mounted_volumes, scan_note, share_px, sort_tree, BlobNote, DiskAccess, LegendRow,
@@ -178,6 +178,7 @@ impl SpaceTreeApp {
         let descending = self.descending;
         thread::Builder::new()
             .name("spacetree-scan".into())
+            .stack_size(WALK_STACK)
             .spawn(move || {
                 // A whole-disk walk can take minutes. Show filesystem free space
                 // immediately; it does not depend on the walk's readable total.
