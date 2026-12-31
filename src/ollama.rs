@@ -121,20 +121,27 @@ fn is_partial(blob: &str) -> bool {
 fn blob_note(store: &OllamaStore, blob: &str) -> BlobNote {
     let uses = store.uses(blob);
     if let Some(first) = uses.first() {
-        let label = if uses.len() == 1 {
+        // Count models, not (model, kind) pairs: one model can list the same
+        // blob as license, template, and config. `ollama_report` already does.
+        let models = uses
+            .iter()
+            .map(|u| u.model.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let label = if models == 1 {
             format!("{} · {}", first.model, first.kind)
         } else {
-            format!("{} +{} · {}", first.model, uses.len() - 1, first.kind)
+            format!("{} +{} · {}", first.model, models - 1, first.kind)
         };
-        let mut detail = vec![if uses.len() == 1 {
+        let mut detail = vec![if models == 1 {
             "Ollama blob used by 1 model:".to_string()
         } else {
-            format!("Ollama blob shared by {} models:", uses.len())
+            format!("Ollama blob shared by {models} models:")
         }];
         detail.extend(uses.iter().map(|u| format!("  {} ({})", u.model, u.kind)));
         if !store.unreadable.is_empty() {
             detail.push("Inventory incomplete; additional models may reference this blob.".into());
-        } else if uses.len() > 1 {
+        } else if models > 1 {
             detail.push("It stays until every one of them is removed".to_string());
         } else if let Some(command) = remove_command(&first.model) {
             detail.push(format!("`{command}` removes it"));
@@ -614,6 +621,111 @@ mod tests {
         for hostile in ["x; rm -rf ~", "$(id):1", "-rf", "a b", ""] {
             assert_eq!(remove_command(hostile), None, "{hostile}");
         }
+    }
+
+    #[test]
+    fn blob_note_counts_distinct_models_not_layer_roles() {
+        let dir =
+            std::env::temp_dir().join(format!("spacetree-ollama-roles-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let lib = dir.join("manifests/registry.ollama.ai/library");
+        fs::create_dir_all(lib.join("m")).unwrap();
+        fs::create_dir_all(lib.join("other")).unwrap();
+        fs::create_dir_all(dir.join("blobs")).unwrap();
+        // One model lists the same blob as license, template, and config.
+        fs::write(
+            lib.join("m/latest"),
+            r#"{"config":{"mediaType":"application/vnd.ollama.image.config","digest":"sha256:aaaa"},
+              "layers":[
+                {"mediaType":"application/vnd.ollama.image.license","digest":"sha256:aaaa"},
+                {"mediaType":"application/vnd.ollama.image.template","digest":"sha256:aaaa"},
+                {"mediaType":"application/vnd.ollama.image.model","digest":"sha256:bbbb"}]}"#,
+        )
+        .unwrap();
+        // A second model shares the model layer, and also lists it twice.
+        fs::write(
+            lib.join("other/v1"),
+            r#"{"layers":[
+                {"mediaType":"application/vnd.ollama.image.model","digest":"sha256:bbbb"},
+                {"mediaType":"application/vnd.ollama.image.adapter","digest":"sha256:bbbb"}]}"#,
+        )
+        .unwrap();
+        for blob in ["sha256-aaaa", "sha256-bbbb"] {
+            fs::write(dir.join("blobs").join(blob), b"x").unwrap();
+        }
+        let store = OllamaStore::load(&dir).unwrap();
+        assert_eq!(store.models.len(), 2);
+        assert!(store.unreadable.is_empty());
+
+        let own = blob_note(&store, "sha256-aaaa");
+        assert_eq!(own.label, "m:latest · license");
+        assert_eq!(own.detail[0], "Ollama blob used by 1 model:");
+        assert!(
+            own.detail
+                .iter()
+                .any(|line| line.contains("m:latest (license)")),
+            "{:?}",
+            own.detail
+        );
+        assert!(
+            own.detail
+                .iter()
+                .any(|line| line.contains("m:latest (template)")),
+            "{:?}",
+            own.detail
+        );
+        assert!(
+            own.detail
+                .iter()
+                .any(|line| line.contains("m:latest (config)")),
+            "{:?}",
+            own.detail
+        );
+        assert!(
+            own.detail
+                .iter()
+                .any(|line| line.contains("`ollama rm m:latest` removes it")),
+            "{:?}",
+            own.detail
+        );
+        assert!(
+            !own.detail.iter().any(|line| line.contains("shared by")),
+            "{:?}",
+            own.detail
+        );
+        assert!(!own.label.contains('+'), "{}", own.label);
+
+        let shared = blob_note(&store, "sha256-bbbb");
+        assert_eq!(shared.label, "m:latest +1 · model");
+        assert_eq!(shared.detail[0], "Ollama blob shared by 2 models:");
+        assert!(
+            shared
+                .detail
+                .iter()
+                .any(|line| line.contains("It stays until every one of them is removed")),
+            "{:?}",
+            shared.detail
+        );
+        assert!(
+            !shared.detail.iter().any(|line| line.contains("ollama rm")),
+            "{:?}",
+            shared.detail
+        );
+
+        let (report, complete) = ollama_report(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(complete, "{report}");
+        let own_line = report
+            .lines()
+            .find(|line| line.contains("sha256-aaaa"))
+            .expect("own blob in report");
+        assert!(
+            !own_line.contains("shared with"),
+            "single-model multi-role blob must not look shared: {own_line}"
+        );
+        assert!(report.contains("ollama rm m:latest"), "{report}");
+        assert!(report.contains("shared with other:v1"), "{report}");
+        assert!(report.contains("shared with m:latest"), "{report}");
     }
 
     #[test]
